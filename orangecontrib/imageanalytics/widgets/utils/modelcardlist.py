@@ -1,10 +1,11 @@
 """
 Card-style list for choosing models.
 
-Each model is presented as a card showing its name, size, year and typical
-use case, together with indicators for the local model files: making a
-model that is not yet downloaded current starts the download and the card
-shows a progress indicator, while downloaded models offer a delete button.
+Each model is presented as a card showing its name, year, size, embedding
+dimensions and typical use case, together with indicators for the local
+model files: making a model that is not yet downloaded current starts the
+download and the card shows a progress indicator, while downloaded models
+offer a delete button.
 
 The widget is task-agnostic (image embedding, classification, ...);
 concrete tasks provide :class:`Model` adapters describing their models.
@@ -72,6 +73,9 @@ _DOWNLOAD_TOOLTIP = (
     "The model file is downloaded automatically when the model becomes"
     " current")
 
+#: Tooltip shown on cards whose model is bundled with the package
+_BUNDLED_TOOLTIP = "Included with the add-on"
+
 #: Size of the status icons in pixels
 _ICON_SIZE = 16
 
@@ -106,10 +110,14 @@ class Model:
         Model identifier.
     name : str
         Display name.
-    year, size
-        Metadata shown in the card's meta line.
+    year, size, dims
+        Metadata shown in the card's meta line (publication year, number
+        of parameters and embedding dimensions).
     use : str
         Typical use case shown on the card.
+    download_mb : int
+        Approximate download size in megabytes; shown in the download
+        tooltip. ``None`` or 0 when not applicable.
     is_local : bool
         The model has local files to manage.
     can_download : bool
@@ -121,7 +129,9 @@ class Model:
     name: str = ""
     year = None
     size = None
+    dims = None
     use: str = ""
+    download_mb = None
     is_local: bool = False
     can_download: bool = False
     can_delete: bool = False
@@ -248,11 +258,12 @@ class ModelCard(QFrame):
     """
     A card representing a single :class:`Model`.
 
-    The card shows the model name, size, year and typical use case. When a
-    local model that is not yet downloaded is activated, the download starts
-    automatically and the card shows a progress indicator; once downloaded,
-    the card offers a delete button (the Del key deletes the model as
-    well, subject to the same restrictions).
+    The card shows the model name, year, size, embedding dimensions and
+    typical use case. When a local model that is not yet downloaded is
+    activated, the download starts automatically and the card shows a
+    progress indicator; once downloaded, the card offers a delete button
+    (the Del key deletes the model as well, subject to the same
+    restrictions).
 
     The card has two independent highlight states: *active* (the task's
     model in use, shown as a tinted background) and *current* (the
@@ -469,7 +480,9 @@ class ModelCard(QFrame):
         if self._model.year:
             parts.append(str(self._model.year))
         if self._model.size:
-            parts.append(str(self._model.size))
+            parts.append(f"{self._model.size} params")
+        if self._model.dims:
+            parts.append(f"{self._model.dims} dims")
         return " · ".join(parts) if parts else "—"
 
     def _status_page(self, horizontal: bool = True):
@@ -544,9 +557,19 @@ class ModelCard(QFrame):
     def _set_status(self, status: str):
         self._status = status
         self._status_widget.setCurrentWidget(self._status_pages[status])
-        self.setToolTip(
-            _DOWNLOAD_TOOLTIP if status == STATUS_DOWNLOAD else "")
+        self.setToolTip(self._status_tooltip(status))
         self._update_delete_availability()
+
+    def _status_tooltip(self, status: str) -> str:
+        """Return the card's tooltip for the given status page."""
+        if status == STATUS_DOWNLOAD:
+            mb = self._model.download_mb
+            if mb:
+                return f"Downloads ≈{mb:,} MB on first use"
+            return _DOWNLOAD_TOOLTIP
+        if status == STATUS_BUNDLED:
+            return _BUNDLED_TOOLTIP
+        return ""
 
     @Slot(bool, str)
     def _download_finished(self, success: bool, error: str):

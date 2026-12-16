@@ -27,7 +27,9 @@ class FakeModel(Model):
         self.name = meta.pop("name", key)
         self.year = meta.pop("year", None)
         self.size = meta.pop("size", None)
+        self.dims = meta.pop("dims", None)
         self.use = meta.pop("use", "")
+        self.download_mb = meta.pop("download_mb", None)
         self.is_local = is_local
         self.can_download = can_download
         self.can_delete = can_download
@@ -95,6 +97,35 @@ class TestModelCardList(GuiTest):
         self.assertEqual(
             [view.card_at(i).status() for i in range(view.count())],
             [STATUS_REMOTE, STATUS_BUNDLED, STATUS_DOWNLOAD, STATUS_READY])
+
+    def test_meta_line_shows_year_size_and_dims(self):
+        """
+        The card's meta line shows the publication year, the number of
+        parameters and the embedding dimensions; missing values are
+        omitted.
+        """
+        view = self.make_list(
+            FakeModel("full", year=2016, size="23.8 M", dims=2048),
+            FakeModel("partial", year=2022, dims=768),
+            FakeModel("empty"),
+        )
+        self.assertEqual(
+            view.card_at(0)._meta_text(), "2016 · 23.8 M params · 2048 dims")
+        self.assertEqual(view.card_at(1)._meta_text(), "2022 · 768 dims")
+        self.assertEqual(view.card_at(2)._meta_text(), "—")
+
+    def test_status_tooltips(self):
+        """
+        A downloadable card's tooltip reports the approximate download
+        size; a bundled model is marked as included with the add-on.
+        """
+        view = self.make_list(
+            FakeModel("dl", is_local=True, can_download=True, download_mb=48),
+            FakeModel("bundled", is_local=True),
+        )
+        self.assertEqual(view.card_at(0).toolTip(),
+                         "Downloads ≈48 MB on first use")
+        self.assertEqual(view.card_at(1).toolTip(), "Included with the add-on")
 
     def test_activating_uncached_model_downloads_it(self):
         """

@@ -44,6 +44,9 @@ class LocalEmbedder:
         self._cache.persist_cache()
         return all_embeddings
 
+    def clear_cache(self):
+        self._cache.clear_cache()
+
     def _load_image(self, path: str) -> PIL.Image.Image | None:
         # Use a thread local image loader, due to requests-cache/issues/845
         # (really a cpython sqlite bug)

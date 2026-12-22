@@ -9,170 +9,111 @@ from orangecontrib.imageanalytics.timm_model import InceptionV3, \
     Inception_Next_Atto, Inception_Next_Tiny
 
 from orangecontrib.imageanalytics.local_embedder import LocalEmbedder
-from orangecontrib.imageanalytics.server_embedder import ServerEmbedder
 from orangecontrib.imageanalytics.squeezenet_model import SqueezenetModel
 from orangecontrib.imageanalytics.utils.image_utils import extract_paths
 
+def _imagenet(name, model, dims, year, params, download, use, description,
+              *, image_size=(224, 224)):
+    return {
+        "name": name,
+        "description": description,
+        "use": use,
+        "year": year,
+        "size": params,
+        "dims": dims,
+        "download": download,  # MB
+        "target_image_size": image_size,
+        "layers": ["penultimate"],
+        "is_local": True,
+        "model": model,
+    }
+
+
+#: Embedders, in the order shown in the widget. Keys are stored in workflows.
 MODELS = {
-    "inceptionnext_atto-local": {
-        "name": "InceptionNeXt Atto",
-        "description": "InceptionNeXt image recognition model trained on\nImageNet.",
-        "target_image_size": (224, 224),
-        "layers": ["penultimate"],
-        "order": 0,
-        "is_local": True,
-        "model": Inception_Next_Atto,
-    },
-    "inceptionnext_tiny-local": {
-        "name": "InceptionNeXt Tiny",
-        "description": "InceptionNeXt image recognition model trained on\nImageNet.",
-        "target_image_size": (224, 224),
-        "layers": ["penultimate"],
-        "order": 0,
-        "is_local": True,
-        "model": Inception_Next_Tiny,
-    },
-    "inception-v3-local": {
-        "name": "Inception v3",
-        "description": "Google's Inception v3 model trained on ImageNet.",
-        "target_image_size": (299, 299),
-        "layers": ["penultimate"],
-        "order": 0,
-        "is_local": True,
-        "model": InceptionV3,
-    },
-    "inception-v3": {
-        "name": "Inception v3",
-        "description": "Google's Inception v3 model trained on ImageNet.",
-        "target_image_size": (299, 299),
-        "layers": ["penultimate"],
-        "order": 1,
-        # batch size tell how many images we send in parallel, this number is
-        # high for inception since it has many workers, but other embedders
-        # send less images since bottleneck are workers, this way we avoid
-        # ReadTimeout because of images waiting in a queue at the server
-        "batch_size": 500,
-    },
-    "inception-v4-local": {
-        "name": "Inception v4",
-        "description": "Google's Inception v4 model trained on ImageNet.",
-        "target_image_size": (299, 299),
-        "layers": ["penultimate"],
-        "order": 1,
-        "is_local": True,
-        "model": InceptionV4,
-    },
-    "resnet18-local": {
-        "name": "ResNet-B (18)",
-        "description": "18-layer image recognition model trained on\nImageNet.",
-        "target_image_size": (224, 224),
-        "layers": ["penultimate"],
-        "order": 2,
-        "is_local": True,
-        "model": ResNet18,
-    },
-    "resnet50-local": {
-        "name": "ResNet-B (50)",
-        "description": "50-layer image recognition model trained on\nImageNet.",
-        "target_image_size": (224, 224),
-        "layers": ["penultimate"],
-        "order": 2,
-        "is_local": True,
-        "model": ResNet50,
-    },
-    "convnext_small-local": {
-        "name": "ConvNeXt Small",
-        "description": "ConvNeXt image recognition model trained on\nImageNet.",
-        "target_image_size": (224, 224),
-        "layers": ["penultimate"],
-        "order": 2,
-        "is_local": True,
-        "model": ConvNeXt_Small,
-    },
-    "convnext_tiny-local": {
-        "name": "ConvNeXt Tiny",
-        "description": "ConvNeXt image recognition model trained on\nImageNet.",
-        "target_image_size": (224, 224),
-        "layers": ["penultimate"],
-        "order": 2,
-        "is_local": True,
-        "model": ConvNeXt_Tiny,
-    },
-    "convnext_atto-local": {
-        "name": "ConvNeXt Atto",
-        "description": "ConvNeXt image recognition model trained on\nImageNet.",
-        "target_image_size": (224, 224),
-        "layers": ["penultimate"],
-        "order": 2,
-        "is_local": True,
-        "model": ConvNeXt_Atto,
-    },
-    "painters": {
-        "name": "Painters",
-        "description": "A model trained to predict painters from artwork\nimages.",
-        "target_image_size": (256, 256),
-        "layers": ["penultimate"],
-        "order": 4,
-        "batch_size": 500,
-    },
-    "deeploc": {
-        "name": "DeepLoc",
-        "description": "A model trained to analyze yeast cell images.",
-        "target_image_size": (64, 64),
-        "layers": ["penultimate"],
-        "order": 5,
-        "batch_size": 500,
-    },
-    "vgg16": {
-        "name": "VGG-16",
-        "description": "16-layer image recognition model trained on\nImageNet.",
-        "target_image_size": (224, 224),
-        "layers": ["penultimate"],
-        "order": 2,
-        "batch_size": 500,
-    },
-    "vgg19": {
-        "name": "VGG-19",
-        "description": "19-layer image recognition model trained on\nImageNet.",
-        "target_image_size": (224, 224),
-        "layers": ["penultimate"],
-        "order": 3,
-        "batch_size": 500,
-    },
-    "openface": {
-        "name": "openface",
-        "description": "Face recognition model trained on FaceScrub and\n"
-        "CASIA-WebFace datasets.",
-        "target_image_size": (256, 256),
-        "layers": ["penultimate"],
-        "order": 6,
-        "batch_size": 500,
-    },
-    "squeezenet": {
-        "name": "SqueezeNet",
-        "description": "Deep model for image recognition that achieves \n"
-        "AlexNet-level accuracy on ImageNet with \n"
-        "50x fewer parameters.",
-        "target_image_size": (227, 227),
-        "layers": ["penultimate"],
-        "order": 1,
-        "is_local": True,
-        "batch_size": 16,
-        "model": SqueezenetModel,
-    },
+    "inceptionnext_atto-local": _imagenet(
+        "InceptionNeXt Atto", Inception_Next_Atto, 960, 2024, "4.2 M", 8,
+        "Fast, lightweight image embedding",
+        "InceptionNeXt image recognition model trained on ImageNet.",
+    ),
+    "inceptionnext_tiny-local": _imagenet(
+        "InceptionNeXt Tiny", Inception_Next_Tiny, 2304, 2024, "28 M", 56,
+        "Efficient general-purpose image recognition",
+        "InceptionNeXt image recognition model trained on ImageNet.",
+    ),
+    "inception-v3-local": _imagenet(
+        "Inception v3", InceptionV3, 2048, 2016, "23.8 M", 48,
+        "General-purpose image classification",
+        "Google's Inception v3 model trained on ImageNet.",
+        image_size=(299, 299),
+    ),
+    "inception-v4-local": _imagenet(
+        "Inception v4", InceptionV4, 1536, 2017, "42.7 M", 85,
+        "High-accuracy image recognition",
+        "Google's Inception v4 model trained on ImageNet.",
+        image_size=(299, 299),
+    ),
+    "squeezenet": dict(
+        _imagenet(
+            "SqueezeNet", SqueezenetModel, 1000, 2016, "1.2 M", 0,
+            "Resource-constrained image analytics",
+            "Deep model for image recognition that achieves AlexNet-level "
+            "accuracy on ImageNet with 50x fewer parameters. Included with "
+            "the add-on.",
+            image_size=(227, 227),
+        ),
+        batch_size=16,
+    ),
+    "resnet18-local": _imagenet(
+        "ResNet-B (18)", ResNet18, 512, 2016, "11.7 M", 23,
+        "Fast feature extraction, baseline classification",
+        "18-layer residual network trained on ImageNet.",
+    ),
+    "resnet50-local": _imagenet(
+        "ResNet-B (50)", ResNet50, 2048, 2016, "25.6 M", 51,
+        "General-purpose transfer learning",
+        "50-layer residual network trained on ImageNet.",
+    ),
+    "convnext_small-local": _imagenet(
+        "ConvNeXt Small", ConvNeXt_Small, 768, 2022, "50.2 M", 117,
+        "High-quality visual feature extraction",
+        "ConvNeXt image recognition model trained on ImageNet-12k.",
+    ),
+    "convnext_tiny-local": _imagenet(
+        "ConvNeXt Tiny", ConvNeXt_Tiny, 768, 2022, "28.6 M", 89,
+        "Balanced accuracy and computational cost",
+        "ConvNeXt image recognition model trained on ImageNet-22k.",
+    ),
+    "convnext_atto-local": _imagenet(
+        "ConvNeXt Atto", ConvNeXt_Atto, 320, 2022, "3.7 M", 7,
+        "Lightweight image embedding, edge computing",
+        "ConvNeXt image recognition model trained on ImageNet.",
+    ),
+}
+for _order, _info in enumerate(MODELS.values()):
+    _info["order"] = _order
+
+DEFAULT_EMBEDDER = "inceptionnext_atto-local"
+
+#: Embedders that were computed on a server; maps them to local replacements
+REMOVED_EMBEDDERS = {
+    "inception-v3": ("Inception v3 (Remote)", "inception-v3-local"),
+    "vgg16": ("VGG-16 (Remote)", "resnet50-local"),
+    "vgg19": ("VGG-19 (Remote)", "resnet50-local"),
+    "painters": ("Painters (Remote)", DEFAULT_EMBEDDER),
+    "deeploc": ("DeepLoc (Remote)", DEFAULT_EMBEDDER),
+    "openface": ("openface (Remote)", DEFAULT_EMBEDDER),
 }
 
 
 class ImageEmbedder:
     """
-    Client side functionality for accessing a remote image embedding backend.
+    Embed images with a local model.
 
     Attributes
     ----------
     model
         Name of the model, must be one from MODELS dictionary
-    server_url
-        The url of the server with embedding backend.
 
     Examples
     --------
@@ -192,20 +133,25 @@ class ImageEmbedder:
 
     _embedder = None
 
-    def __init__(
-        self,
-        model: str = "inception-v3",
-        server_url: str = "https://api.garaza.io/",
-    ):
-        self.server_url = server_url
+    def __init__(self, model: str = DEFAULT_EMBEDDER):
         self.model = model
         self._model_settings = self._get_model_settings_confidently()
 
     def is_local_embedder(self) -> bool:
         """
-        Tells whether selected embedder is local or not.
+        Tells whether selected embedder is local (all embedders are local).
         """
-        return self._model_settings.get("is_local", False)
+        return True
+
+    def is_cached(self) -> bool:
+        """Tells whether the model is downloaded."""
+        return self._model_settings["model"].is_cached()
+
+    def download(self, progress_callback=None) -> None:
+        """Download the model if it is not downloaded yet."""
+        model = self._model_settings["model"]
+        if not model.is_cached():
+            model.download_from_hf(progress_callback=progress_callback)
 
     def _get_model_settings_confidently(self) -> Dict[str, Any]:
         """
@@ -223,19 +169,10 @@ class ImageEmbedder:
 
     def _init_embedder(self) -> None:
         """
-        Init local or server embedder.
+        Init the embedder.
         """
-        if self.is_local_embedder():
-            bsize = self._model_settings.get("batch_size", LocalEmbedder.DEFAULT_BATCH_SIZE)
-            self._embedder = LocalEmbedder(self.model, self._model_settings, batch_size=bsize)
-        else:
-            self._embedder = ServerEmbedder(
-                self.model,
-                self._model_settings["batch_size"],
-                self.server_url,
-                "image",
-                self._model_settings["target_image_size"]
-            )
+        bsize = self._model_settings.get("batch_size", LocalEmbedder.DEFAULT_BATCH_SIZE)
+        self._embedder = LocalEmbedder(self.model, self._model_settings, batch_size=bsize)
 
     def __call__(
         self,
@@ -412,7 +349,6 @@ class ImageEmbedder:
 
 if __name__ == "__main__":
     image_file_paths = ["tests/test_images/example_image_0.jpg"]
-    # with ImageEmbedder(model='inception-v3') as embedder:
     with ImageEmbedder(model="squeezenet") as embedder:
         embedder.clear_cache()
         print(embedder(image_file_paths))

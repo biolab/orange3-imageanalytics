@@ -3,9 +3,11 @@ Card-style list for choosing models.
 
 Each model is presented as a card showing its name, year, size, embedding
 dimensions and typical use case, together with indicators for the local
-model files: making a model that is not yet downloaded current starts the
-download and the card shows a progress indicator, while downloaded models
-offer a delete button.
+model files. The owning widget's task drives downloads: while a download
+runs, it reports progress to the active card through
+:meth:`ModelCard.begin_download`, :meth:`ModelCard.set_progress` and
+:meth:`ModelCard.end_download`, so that cancelling the task interrupts the
+download as well. Downloaded models offer a delete button.
 
 The widget is task-agnostic (image embedding, classification, ...);
 concrete tasks provide :class:`Model` adapters describing their models.
@@ -16,7 +18,7 @@ import logging
 import os.path
 from functools import lru_cache
 
-from AnyQt.QtCore import QEvent, QSize, Qt, QThread, QTimer, Signal, Slot
+from AnyQt.QtCore import QEvent, QSize, Qt, QTimer, Signal
 from AnyQt.QtGui import QColor, QIcon, QKeySequence, QPalette, QShortcut
 from AnyQt.QtWidgets import (
     QFrame, QGridLayout, QHBoxLayout, QLabel, QProgressBar, QScrollArea,
@@ -70,8 +72,7 @@ _ACTIVE_TINT = 0.3
 
 #: Tooltip shown on cards whose model is not downloaded yet
 _DOWNLOAD_TOOLTIP = (
-    "The model file is downloaded automatically when the model becomes"
-    " current")
+    "The model files are downloaded automatically on demand")
 
 #: Tooltip shown on cards whose model is bundled with the package
 _BUNDLED_TOOLTIP = "Included with the add-on"
@@ -146,61 +147,16 @@ class Model:
     def download(self, progress_callback=None):
         """Download the model files.
 
-        ``progress_callback`` is called as ``progress_callback(count,
-        total)`` with the number of bytes downloaded so far and the total
-        number of bytes (``total`` may be 0 when unknown).
+        Called from the owning widget's worker thread. ``progress_callback``
+        is called as ``progress_callback(count, total)`` with the number of
+        bytes downloaded so far and the total number of bytes (``total`` may
+        be 0 when unknown); raising from it aborts the download.
         """
         raise NotImplementedError
 
     def remove(self):
         """Delete the downloaded model files."""
         pass
-
-
-class _DownloadWorker(QThread):
-    """
-    Download a model in the background and report progress.
-
-    Signals
-    -------
-    progress (int)
-        Download progress in percent (0 - 100).
-    completed (bool, str)
-        ``(success, error_message)``; ``success`` is ``True`` when the
-        download completed without errors.
-    """
-
-    progress = Signal(int)
-    #: emitted when the download finishes with ``(success, error)``
-    completed = Signal(bool, str)
-
-    def __init__(self, model: Model, parent=None):
-        super().__init__(parent)
-        self._model = model
-        self._interrupted = False
-
-    def request_interruption(self):
-        """Request that the download is aborted at the next opportunity."""
-        self._interrupted = True
-
-    def run(self):
-        try:
-            self._model.download(progress_callback=self._report_progress)
-        except InterruptedError:
-            # interruption is not an error
-            self.completed.emit(True, "")
-        except Exception as ex:
-            log.debug("Model download failed", exc_info=True)
-            self.completed.emit(False, str(ex))
-        else:
-            self.completed.emit(True, "")
-
-    def _report_progress(self, count, total):
-        if self._interrupted:
-            raise InterruptedError("download interrupted")
-        # total may be 0 or None when unknown
-        if total:
-            self.progress.emit(min(100, int(count * 100 / total)))
 
 
 class StatusWidget(QWidget):
@@ -259,11 +215,11 @@ class ModelCard(QFrame):
     A card representing a single :class:`Model`.
 
     The card shows the model name, year, size, embedding dimensions and
-    typical use case. When a local model that is not yet downloaded is
-    activated, the download starts automatically and the card shows a
-    progress indicator; once downloaded, the card offers a delete button
-    (the Del key deletes the model as well, subject to the same
-    restrictions).
+    typical use case. The owning widget's task drives model downloads and
+    reports them to the card (:meth:`begin_download`, :meth:`set_progress`,
+    :meth:`end_download`, :meth:`download_failed`); once a model is
+    downloaded, the card offers a delete button (the Del key deletes the
+    model as well, subject to the same restrictions).
 
     The card has two independent highlight states: *active* (the task's
     model in use, shown as a tinted background) and *current* (the
@@ -281,9 +237,9 @@ class ModelCard(QFrame):
         Emitted on PageUp/PageDown press with ``-1`` or ``1``.
     homeRequested, endRequested
         Emitted on Home/End key press.
-    downloadFinished (bool, str)
-        Emitted when a background download finishes with
-        ``(success, error_message)``.
+    retryRequested (str)
+        Emitted with the model key when the user asks to retry a failed
+        download.
     """
 
     activated = Signal()
@@ -291,12 +247,12 @@ class ModelCard(QFrame):
     pageRequested = Signal(int)
     homeRequested = Signal()
     endRequested = Signal()
-    downloadFinished = Signal(bool, str)
+    retryRequested = Signal(str)
 
     def __init__(self, model: Model, parent=None):
         super().__init__(parent)
         self._model = model
-        self._worker: _DownloadWorker | None = None
+        self._downloading = False
         self._active = False
         self._mouse_pressed = False
         self._stylesheet = ""
@@ -307,8 +263,10 @@ class ModelCard(QFrame):
         self.setCursor(Qt.PointingHandCursor)
         self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
 
-        # keyboard equivalent of the delete button
+        # keyboard equivalent of the delete button; widget context so
+        # multiple cards in one window do not make the shortcut ambiguous
         self._delete_shortcut = QShortcut(QKeySequence(Qt.Key_Delete), self)
+        self._delete_shortcut.setContext(Qt.WidgetShortcut)
         self._delete_shortcut.activated.connect(self.delete_model)
 
         self._build_ui()
@@ -333,12 +291,12 @@ class ModelCard(QFrame):
         return self._status
 
     def is_downloading(self) -> bool:
-        """Return ``True`` while a model download is in progress."""
-        return self._worker is not None and self._worker.isRunning()
+        """Return ``True`` while the card shows a download in progress."""
+        return self._downloading
 
     def refresh_status(self):
         """Update the status area according to the model's cache state."""
-        if self.is_downloading():
+        if self._downloading:
             # keep showing the progress page while a download is in flight
             return
         model = self._model
@@ -351,20 +309,37 @@ class ModelCard(QFrame):
         else:
             self._set_status(STATUS_DOWNLOAD)
 
-    def start_download(self):
-        """Start downloading the model file in the background."""
-        if self.is_downloading():
+    def begin_download(self):
+        """Show the download progress page; a download is starting."""
+        if self._downloading:
             return  # pragma: no cover
+        self._downloading = True
         self._progress_bar.setValue(0)
-        self._worker = _DownloadWorker(self._model, self)
-        self._worker.progress.connect(self._progress_bar.setValue)
-        self._worker.completed.connect(self._download_finished)
-        # start before switching pages so is_downloading() is already true
-        self._worker.start()
         self._set_status(STATUS_PROGRESS)
+
+    def set_progress(self, percent: float):
+        """Update the download progress indicator (0 - 100)."""
+        self._progress_bar.setValue(int(percent))
+
+    def end_download(self):
+        """Leave the download state and show the cache status.
+
+        Used both when the download completed and when it was cancelled;
+        a failed download is reported with :meth:`download_failed`.
+        """
+        self._downloading = False
+        self.refresh_status()
+
+    def download_failed(self, error: str):
+        """Show a download failure with a retry button."""
+        self._downloading = False
+        self._error_status.set_text(f"Download failed: {error}")
+        self._set_status(STATUS_ERROR)
 
     def delete_model(self):
         """Delete the cached model files."""
+        if not self._delete_allowed():
+            return
         self._model.remove()
         self.refresh_status()
 
@@ -372,12 +347,13 @@ class ModelCard(QFrame):
         """Return whether deleting this card's model is currently allowed.
 
         Deleting the active model would leave the task without a usable
-        model; it is only allowed while the card is not active and no
-        download is in flight.
+        model; deletion is only allowed for downloaded files while the
+        card is not active and no download is in flight.
         """
         return (self._model.can_delete
+                and self._model.is_downloaded()
                 and not self._active
-                and not self.is_downloading())
+                and not self._downloading)
 
     def set_active(self, active: bool):
         """Mark or unmark the card as the task's active model.
@@ -399,17 +375,6 @@ class ModelCard(QFrame):
             "The currently used model cannot be deleted"
             if self._active else
             "Delete the downloaded model file")
-
-    def ensure_downloaded(self):
-        """Start the model download if the model is not cached yet."""
-        if self._status == STATUS_DOWNLOAD:
-            self.start_download()
-
-    def shutdown(self):
-        """Request interruption of a running download and wait for it."""
-        if self.is_downloading():
-            self._worker.request_interruption()
-            self._worker.wait(5000)
 
     # -- ui --------------------------------------------------------------
 
@@ -530,12 +495,13 @@ class ModelCard(QFrame):
         error_page, error_layout = self._status_page()
         error_layout.setSpacing(6)
         self._error_status = StatusWidget(secondary=True, word_wrap=True)
-        retry_button = SimpleButton(focusPolicy=Qt.NoFocus)
-        retry_button.setIcon(_styled_icon("Retry.svg"))
-        retry_button.setToolTip("Retry the download")
-        retry_button.clicked.connect(self.start_download)
+        self._retry_button = SimpleButton(focusPolicy=Qt.NoFocus)
+        self._retry_button.setIcon(_styled_icon("Retry.svg"))
+        self._retry_button.setToolTip("Retry the download")
+        self._retry_button.clicked.connect(
+            lambda: self.retryRequested.emit(self.key()))
         error_layout.addWidget(self._error_status, 1)
-        error_layout.addWidget(retry_button)
+        error_layout.addWidget(self._retry_button)
         self._add_status_page(STATUS_ERROR, error_page)
 
         # bundled local model (no download needed)
@@ -570,18 +536,6 @@ class ModelCard(QFrame):
         if status == STATUS_BUNDLED:
             return _BUNDLED_TOOLTIP
         return ""
-
-    @Slot(bool, str)
-    def _download_finished(self, success: bool, error: str):
-        # drop the worker before refreshing so it is not seen as
-        # still in flight
-        self._worker = None
-        if success:
-            self.refresh_status()
-        else:
-            self._error_status.set_text(f"Download failed: {error}")
-            self._set_status(STATUS_ERROR)
-        self.downloadFinished.emit(success, error)
 
     # -- events ----------------------------------------------------------
 
@@ -700,6 +654,13 @@ class ModelCardList(QScrollArea):
             return self._cards[self._active_index]
         return None
 
+    def card_for_key(self, key: str) -> ModelCard | None:
+        """Return the card for the model with ``key`` or ``None``."""
+        for card in self._cards:
+            if card.key() == key:
+                return card
+        return None
+
     def set_active_index(self, index: int):
         """Mark the card at the given index as the active model.
 
@@ -726,11 +687,6 @@ class ModelCardList(QScrollArea):
         for card in self._cards:
             card.refresh_status()
 
-    def shutdown(self):
-        """Interrupt and wait for any running downloads."""
-        for card in self._cards:
-            card.shutdown()
-
     def changeEvent(self, event):
         if event.type() in (QEvent.PaletteChange, QEvent.StyleChange):
             # defer: Qt enum args misbehave in dispatch
@@ -743,7 +699,8 @@ class ModelCardList(QScrollArea):
             card._update_style()
 
     def _card_activated(self, index: int):
-        self._cards[index].ensure_downloaded()
+        # downloads are driven by the owning widget's task, not by the
+        # card list
         self.activated.emit(index)
 
     def _set_current_and_show(self, index: int):
@@ -752,7 +709,6 @@ class ModelCardList(QScrollArea):
         if not 0 <= index < len(self._cards):
             return
         self._scroll_to(index)
-        # focus may have moved to the delete button meanwhile
         self._cards[index].setFocus()
 
     def _page_navigate(self, index: int, direction: int):

@@ -1,4 +1,3 @@
-import threading
 import unittest
 from unittest.mock import patch
 
@@ -36,16 +35,12 @@ class FakeModel(Model):
         self.downloaded = downloaded
         self.download_calls = 0
         self.remove_calls = 0
-        #: optional event holding the (fake) download in the worker thread
-        self.download_gate = None
 
     def is_downloaded(self):
         return not self.is_local or self.downloaded
 
     def download(self, progress_callback=None):
         self.download_calls += 1
-        if self.download_gate is not None:
-            self.download_gate.wait(10)
         if progress_callback is not None:
             progress_callback(1, 1)
         self.downloaded = True
@@ -62,16 +57,6 @@ class TestModelCardList(GuiTest):
             view.add_model(model)
         self.addCleanup(view.deleteLater)
         return view
-
-    def wait_for_status(self, card, status, timeout=5000):
-        r = QTest.qWaitFor(lambda: card.status() == status, timeout=timeout)
-        if not r:
-            self.fail(f"card did not reach status {status!r}")
-
-    def wait_for_download_start(self, model, timeout=5000):
-        r = QTest.qWaitFor(lambda: model.download_calls, timeout=timeout)
-        if not r:
-            self.fail("download did not start")
 
     def focused_index(self, view):
         """Return the index of the card that currently has the focus
@@ -127,40 +112,38 @@ class TestModelCardList(GuiTest):
                          "Downloads ≈48 MB on first use")
         self.assertEqual(view.card_at(1).toolTip(), "Included with the add-on")
 
-    def test_activating_uncached_model_downloads_it(self):
+    def test_activation_does_not_download(self):
         """
-        Activating a model that is not downloaded starts the download
-        automatically; the card reports the progress and switches to the
-        downloaded state when it finishes.
+        Activating a card only reports the activation; downloads are
+        driven by the owning widget's task.
         """
         model = FakeModel("m", is_local=True, can_download=True)
-        model.download_gate = threading.Event()
-        self.addCleanup(model.download_gate.set)
         view = self.make_list(model)
-        card = view.card_at(0)
-        QTest.mouseClick(card, Qt.LeftButton)
-        # wait for the download worker to pick up the model
-        self.wait_for_download_start(model, timeout=6000)
-        self.assertEqual(card.status(), STATUS_PROGRESS)
-        self.assertEqual(model.download_calls, 1)
-        model.download_gate.set()
-        self.wait_for_status(card, STATUS_READY)
+        QTest.mouseClick(view.card_at(0), Qt.LeftButton)
+        self.assertEqual(model.download_calls, 0)
+        self.assertEqual(view.card_at(0).status(), STATUS_DOWNLOAD)
 
-    def test_interrupted_download_is_not_an_error(self):
+    def test_download_progress_api(self):
         """
-        Interrupting a running download (shutdown) returns the card to the
-        download state instead of showing an error.
+        begin_download/set_progress drive the progress page; end_download
+        returns to the status matching the cache state.
         """
         model = FakeModel("m", is_local=True, can_download=True)
-        model.download_gate = threading.Event()
-        self.addCleanup(model.download_gate.set)
         view = self.make_list(model)
         card = view.card_at(0)
-        QTest.mouseClick(card, Qt.LeftButton)
+        card.begin_download()
+        self.assertTrue(card.is_downloading())
         self.assertEqual(card.status(), STATUS_PROGRESS)
-        view.shutdown()
-        self.wait_for_status(card, STATUS_DOWNLOAD, 10000)
-        self.assertNotEqual(card.status(), STATUS_ERROR)
+        card.set_progress(42)
+        self.assertEqual(card._progress_bar.value(), 42)
+        card.end_download()
+        self.assertFalse(card.is_downloading())
+        # not downloaded yet: back to the download indicator
+        self.assertEqual(card.status(), STATUS_DOWNLOAD)
+        model.downloaded = True
+        card.begin_download()
+        card.end_download()
+        self.assertEqual(card.status(), STATUS_READY)
 
     def test_refresh_status_keeps_progress_while_downloading(self):
         """
@@ -168,11 +151,9 @@ class TestModelCardList(GuiTest):
         download.
         """
         model = FakeModel("m", is_local=True, can_download=True)
-        model.download_gate = threading.Event()
-        self.addCleanup(model.download_gate.set)
         view = self.make_list(model)
         card = view.card_at(0)
-        QTest.mouseClick(card, Qt.LeftButton)
+        card.begin_download()
         self.assertEqual(card.status(), STATUS_PROGRESS)
         view.refresh_statuses()
         self.assertEqual(card.status(), STATUS_PROGRESS)
@@ -193,24 +174,25 @@ class TestModelCardList(GuiTest):
         self.assertGreaterEqual(update.call_count, 1)
         self.assertFalse(card._delete_button.icon().isNull())
 
-    def test_failed_download_shows_error_and_retries(self):
+    def test_download_failure_shows_error_and_retry(self):
         """
-        A failing download ends in the error state; retrying downloads
-        again.
+        download_failed ends in the error state; the retry button emits
+        retryRequested.
         """
-        class FailingModel(FakeModel):
-            def download(self, progress_callback=None):
-                self.download_calls += 1
-                raise OSError("boom")
-
-        model = FailingModel("m", is_local=True, can_download=True)
+        model = FakeModel("m", is_local=True, can_download=True)
         view = self.make_list(model)
         card = view.card_at(0)
-        QTest.mouseClick(card, Qt.LeftButton)
-        self.wait_for_status(card, STATUS_ERROR)
-        card.start_download()
-        self.wait_for_status(card, STATUS_ERROR)
-        self.assertEqual(model.download_calls, 2)
+        card.begin_download()
+        card.download_failed("boom")
+        self.assertFalse(card.is_downloading())
+        self.assertEqual(card.status(), STATUS_ERROR)
+        self.assertIn("boom", card._error_status._text_label.text())
+        retries = []
+        card.retryRequested.connect(retries.append)
+        QTest.mouseClick(card._retry_button, Qt.LeftButton)
+        self.assertEqual(retries, ["m"])
+        self.assertIs(view.card_for_key("m"), card)
+        self.assertIsNone(view.card_for_key("missing"))
 
     def test_delete(self):
         """
@@ -266,43 +248,50 @@ class TestModelCardList(GuiTest):
     def test_delete_key(self):
         """
         The Del key deletes the model of a focused card, just like
-        clicking its delete button.
+        clicking its delete button, even when other downloaded cards have
+        the same shortcut.
         """
-        model = FakeModel("m", is_local=True, can_download=True,
-                          downloaded=True)
-        view = self.make_list(model)
-        card = self.show_and_focus_card(view)
+        models = [FakeModel(f"m{i}", is_local=True, can_download=True,
+                            downloaded=True) for i in range(3)]
+        view = self.make_list(*models)
+        card = self.show_and_focus_card(view, index=1)
         self.assertEqual(card.status(), STATUS_READY)
         QTest.keyClick(card, Qt.Key_Delete)
-        self.assertEqual(model.remove_calls, 1)
+        self.assertEqual([m.remove_calls for m in models], [0, 1, 0])
         self.assertEqual(card.status(), STATUS_DOWNLOAD)
+        self.assertEqual(view.card_at(0).status(), STATUS_READY)
+        self.assertEqual(view.card_at(2).status(), STATUS_READY)
 
     def test_delete_key_blocked_on_active_card(self):
         """
         The Del key does not delete the model of the active card, just
         like its disabled delete button.
         """
-        model = FakeModel("m", is_local=True, can_download=True,
-                          downloaded=True)
-        view = self.make_list(model)
-        card = self.show_and_focus_card(view)
-        view.set_active_index(0)
+        models = [FakeModel(f"m{i}", is_local=True, can_download=True,
+                            downloaded=True) for i in range(3)]
+        view = self.make_list(*models)
+        card = self.show_and_focus_card(view, index=1)
+        view.set_active_index(1)
         self.assertFalse(card._delete_shortcut.isEnabled())
         QTest.keyClick(card, Qt.Key_Delete)
-        self.assertEqual(model.remove_calls, 0)
+        self.assertEqual([m.remove_calls for m in models], [0, 0, 0])
         self.assertEqual(card.status(), STATUS_READY)
 
     def test_delete_key_noop_for_non_deletable_model(self):
         """
         The Del key does nothing for models that cannot be deleted.
         """
-        model = FakeModel("m", is_local=True, can_download=False,
-                          downloaded=True)
-        view = self.make_list(model)
-        card = self.show_and_focus_card(view)
+        models = [
+            FakeModel("bundled", is_local=True, can_download=False,
+                      downloaded=True),
+            FakeModel("downloadable", is_local=True, can_download=True,
+                      downloaded=True),
+        ]
+        view = self.make_list(*models)
+        card = self.show_and_focus_card(view, index=0)
         self.assertFalse(card._delete_shortcut.isEnabled())
         QTest.keyClick(card, Qt.Key_Delete)
-        self.assertEqual(model.remove_calls, 0)
+        self.assertEqual([m.remove_calls for m in models], [0, 0])
 
     def test_delete_shortcut_disabled_while_downloading(self):
         """
@@ -310,17 +299,46 @@ class TestModelCardList(GuiTest):
         re-enabled once the model is downloaded.
         """
         model = FakeModel("m", is_local=True, can_download=True)
-        model.download_gate = threading.Event()
-        self.addCleanup(model.download_gate.set)
         view = self.make_list(model)
         card = view.card_at(0)
-        QTest.mouseClick(card, Qt.LeftButton)
-        self.wait_for_download_start(model)
+        card.begin_download()
         self.assertEqual(card.status(), STATUS_PROGRESS)
         self.assertFalse(card._delete_shortcut.isEnabled())
-        model.download_gate.set()
-        self.wait_for_status(card, STATUS_READY)
+        model.downloaded = True
+        card.end_download()
+        self.assertEqual(card.status(), STATUS_READY)
         self.assertTrue(card._delete_shortcut.isEnabled())
+
+    def test_delete_shortcut_disabled_before_download(self):
+        """
+        The Del shortcut is disabled until the model files are downloaded.
+        """
+        model = FakeModel("m", is_local=True, can_download=True)
+        view = self.make_list(model)
+        card = self.show_and_focus_card(view)
+        self.assertEqual(card.status(), STATUS_DOWNLOAD)
+        self.assertFalse(card._delete_shortcut.isEnabled())
+        QTest.keyClick(card, Qt.Key_Delete)
+        self.assertEqual(model.remove_calls, 0)
+        self.assertEqual(card.status(), STATUS_DOWNLOAD)
+
+    def test_delete_model_ignores_disallowed_calls(self):
+        """
+        Direct calls to delete_model do not delete the active model or
+        models that are not downloaded.
+        """
+        models = [
+            FakeModel("active", is_local=True, can_download=True,
+                      downloaded=True),
+            FakeModel("not_downloaded", is_local=True, can_download=True),
+        ]
+        view = self.make_list(*models)
+        view.set_active_index(0)
+        view.card_at(0).delete_model()
+        view.card_at(1).delete_model()
+        self.assertEqual([m.remove_calls for m in models], [0, 0])
+        self.assertEqual(view.card_at(0).status(), STATUS_READY)
+        self.assertEqual(view.card_at(1).status(), STATUS_DOWNLOAD)
 
     def test_active_and_current_styles(self):
         """
@@ -379,24 +397,23 @@ class TestModelCardList(GuiTest):
         QTest.keyClick(view.card_at(1), Qt.Key_Up)
         self.assertEqual(self.focused_index(view), 0)
 
-    def test_keyboard_activation_downloads(self):
+    def test_keyboard_activation(self):
         """
-        Enter/Space on a focused card activates it: the card becomes
-        current and the download of an uncached model starts (mere
-        navigation does not).
+        Enter/Space on a focused card activates it (mere navigation
+        does not); activation itself does not download anything.
         """
         first = FakeModel("a", is_local=True, can_download=True)
         second = FakeModel("b", is_local=True, can_download=True)
         view = self.make_list(first, second)
-        card = self.show_and_focus_card(view)
+        card = self.focus_card(view)
         QTest.keyClick(card, Qt.Key_Return)
-        self.assertTrue(card.hasFocus())
-        self.wait_for_download_start(first)
+        self.assertIs(view.focusWidget(), card)
         # Space activates the next card as well
-        other = self.show_and_focus_card(view, 1)
+        other = self.focus_card(view, 1)
         QTest.keyClick(other, Qt.Key_Space)
-        self.assertTrue(other.hasFocus())
-        self.wait_for_download_start(second)
+        self.assertIs(view.focusWidget(), other)
+        self.assertEqual(first.download_calls, 0)
+        self.assertEqual(second.download_calls, 0)
 
     def test_activated_signal(self):
         """

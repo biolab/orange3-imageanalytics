@@ -1,3 +1,5 @@
+import threading
+import time
 import unittest
 from unittest import mock
 from unittest.mock import patch
@@ -10,9 +12,9 @@ from Orange.data import Table, Domain, StringVariable
 from Orange.widgets.tests.base import WidgetTest
 from orangecontrib.imageanalytics.image_embedder import MODELS
 from orangecontrib.imageanalytics.widgets.owimageembedding import \
-    EmbedderModel, OWImageEmbedding, Result
+    EmbedderModel, ModelDownloadError, OWImageEmbedding, Result, run_embedding
 from orangecontrib.imageanalytics.widgets.utils.modelcardlist import (
-    STATUS_BUNDLED, STATUS_DOWNLOAD,
+    STATUS_BUNDLED, STATUS_DOWNLOAD, STATUS_ERROR, STATUS_READY,
 )
 from orangecontrib.imageanalytics.widgets.tests.utils import load_images
 
@@ -51,6 +53,50 @@ def click_embedder_card(w, index):
 
 class DummyCorpus(Table):
     pass
+
+
+class FakeTaskState:
+    """Minimal TaskState stand-in for testing run_embedding."""
+
+    def __init__(self):
+        self.interrupted = False
+        self.progress = []
+        self.statuses = []
+        self.partial = None
+
+    def is_interruption_requested(self):
+        return self.interrupted
+
+    def set_progress_value(self, value):
+        self.progress.append(value)
+
+    def set_status(self, text):
+        self.statuses.append(text)
+
+    def set_partial_result(self, value):
+        self.partial = value
+
+
+class StubEmbedderModel:
+    """Minimal EmbedderModel stand-in for testing run_embedding."""
+
+    key = "stub"
+
+    def __init__(self, downloaded=False, download_error=None):
+        self._downloaded = downloaded
+        self.download_error = download_error
+        self.download_calls = 0
+
+    def is_downloaded(self):
+        return self._downloaded
+
+    def download(self, progress_callback=None):
+        self.download_calls += 1
+        if self.download_error is not None:
+            raise self.download_error
+        if progress_callback is not None:
+            progress_callback(50, 100)
+        self._downloaded = True
 
 
 class TestOWImageEmbedding(WidgetTest):
@@ -152,10 +198,7 @@ class TestOWImageEmbedding(WidgetTest):
         self.assertIs(w.focusWidget(), atto)
         self.assertEqual(w.current_embedder, "squeezenet")
 
-        with patch(
-                "orangecontrib.imageanalytics.widgets.utils.modelcardlist."
-                "ModelCard.ensure_downloaded"):
-            QTest.keyClick(atto, Qt.Key_Return)
+        QTest.keyClick(atto, Qt.Key_Return)
         self.assertEqual(DEFAULT_EMBEDDER, current_embedder_name(w))
         self.assertEqual(DEFAULT_EMBEDDER_KEY, w.current_embedder)
         self.assertEqual(
@@ -193,15 +236,12 @@ class TestOWImageEmbedding(WidgetTest):
         self.assertEqual(run_mock.call_count, 1)
 
         # Enter activates the focused card
-        with patch(
-                "orangecontrib.imageanalytics.widgets.utils.modelcardlist."
-                "ModelCard.ensure_downloaded"):
-            QTest.keyClick(cards.card_at(active + 2), Qt.Key_Return)
+        QTest.keyClick(cards.card_at(active + 2), Qt.Key_Return)
         self.wait_until_finished()
         self.assertEqual(run_mock.call_count, 2)
         self.assertEqual(cards.active_index(), active + 2)
         self.assertEqual(w.current_embedder, w.embedders[active + 2])
-        self.assertEqual(run_mock.call_args[0][2], w.embedders[active + 2])
+        self.assertEqual(run_mock.call_args[0][0].key, w.embedders[active + 2])
 
     def test_embedder_cards(self):
         """
@@ -257,10 +297,7 @@ class TestOWImageEmbedding(WidgetTest):
         """
         w = self.widget
         row = w.embedders.index(DEFAULT_EMBEDDER_KEY)
-        with patch(
-                "orangecontrib.imageanalytics.widgets.utils.modelcardlist."
-                "ModelCard.ensure_downloaded"):
-            click_embedder_card(w, row)
+        click_embedder_card(w, row)
         self.assertEqual(w.current_embedder, DEFAULT_EMBEDDER_KEY)
         self.assertIs(w.focusWidget(), w.embedder_cards.card_at(row))
         self.assertEqual(w.embedder_cards.active_index(), row)
@@ -277,16 +314,13 @@ class TestOWImageEmbedding(WidgetTest):
         """
         w = self.widget
         keys = ("inception-v3-local", "convnext_atto-local", DEFAULT_EMBEDDER_KEY)
-        with patch(
-                "orangecontrib.imageanalytics.widgets.utils.modelcardlist."
-                "ModelCard.ensure_downloaded"):
-            for key in keys:
-                click_embedder_card(w, w.embedders.index(key))
-                self.assertEqual(w.current_embedder, key)
-                self.assertEqual(
-                    w.embedder_cards.active_index(), w.embedders.index(key))
-                self.assertEqual(
-                    w.embedder_info.text(), MODELS[key]["description"])
+        for key in keys:
+            click_embedder_card(w, w.embedders.index(key))
+            self.assertEqual(w.current_embedder, key)
+            self.assertEqual(
+                w.embedder_cards.active_index(), w.embedders.index(key))
+            self.assertEqual(
+                w.embedder_info.text(), MODELS[key]["description"])
 
     @patch(
         "orangecontrib.imageanalytics.widgets.owimageembedding.run_embedding"
@@ -305,21 +339,16 @@ class TestOWImageEmbedding(WidgetTest):
         self.wait_until_finished()
         self.assertEqual(run_mock.call_count, 1)
         self.assertEqual(
-            run_mock.call_args[0][2], w.current_embedder)
+            run_mock.call_args[0][0].key, w.current_embedder)
 
-        with patch(
-                "orangecontrib.imageanalytics.widgets.utils.modelcardlist."
-                "ModelCard.ensure_downloaded"):
-            click_embedder_card(w, w.embedders.index(DEFAULT_EMBEDDER_KEY))
+        click_embedder_card(w, w.embedders.index(DEFAULT_EMBEDDER_KEY))
         self.wait_until_finished()
         self.assertEqual(run_mock.call_count, 2)
-        self.assertEqual(run_mock.call_args[0][2], DEFAULT_EMBEDDER_KEY)
+        self.assertEqual(
+            run_mock.call_args[0][0].key, DEFAULT_EMBEDDER_KEY)
 
         # clicking the already current model is a no-op
-        with patch(
-                "orangecontrib.imageanalytics.widgets.utils.modelcardlist."
-                "ModelCard.ensure_downloaded"):
-            click_embedder_card(w, w.embedders.index(DEFAULT_EMBEDDER_KEY))
+        click_embedder_card(w, w.embedders.index(DEFAULT_EMBEDDER_KEY))
         self.wait_until_finished()
         self.assertEqual(run_mock.call_count, 2)
 
@@ -329,10 +358,7 @@ class TestOWImageEmbedding(WidgetTest):
         and does not raise an error.
         """
         w = self.widget
-        with patch(
-                "orangecontrib.imageanalytics.widgets.utils.modelcardlist."
-                "ModelCard.ensure_downloaded"):
-            click_embedder_card(w, w.embedders.index("convnext_atto-local"))
+        click_embedder_card(w, w.embedders.index("convnext_atto-local"))
         self.assertEqual(w.current_embedder, "convnext_atto-local")
         self.assertFalse(w.Error.unexpected_error.is_shown())
 
@@ -472,7 +498,7 @@ class TestOWImageEmbedding(WidgetTest):
         self.send_signal(w.Inputs.images, table)
         self.wait_until_finished()
         self.assertEqual(run_mock.call_count, 1)
-        self.assertIs(run_mock.call_args[0][1], table.domain.metas[0])
+        self.assertIs(run_mock.call_args[0][2], table.domain.metas[0])
 
         # simulate the user picking the second attribute
         w.cb_image_attr.setCurrentIndex(1)
@@ -480,37 +506,282 @@ class TestOWImageEmbedding(WidgetTest):
         self.wait_until_finished()
         self.assertEqual(run_mock.call_count, 2)
         self.assertEqual(w.cb_image_attr_current_id, 1)
-        self.assertIs(run_mock.call_args[0][1], table.domain.metas[1])
+        self.assertIs(run_mock.call_args[0][2], table.domain.metas[1])
 
         # re-selecting the same attribute does not re-run the embedding
         w.cb_image_attr.activated[int].emit(1)
         self.wait_until_finished()
         self.assertEqual(run_mock.call_count, 2)
 
-    @patch("orangecontrib.imageanalytics.widgets.owimageembedding.run_embedding")
-    def test_download_finished_resumes_embedding(self, run_mock):
+    @patch(
+        "orangecontrib.imageanalytics.widgets.owimageembedding.ImageEmbedder")
+    def test_run_embedding_downloads_before_embeds(self, embedder_cls):
         """
-        When a model download finishes, a pending embedding is re-issued;
-        without input data nothing is started.
+        An uncached model is downloaded first; the download progress and
+        its completion are reported through the callbacks.
+        """
+        embedder_cls.return_value.return_value = (np.zeros((2, 4)), None, 0)
+        model = StubEmbedderModel()
+        state = FakeTaskState()
+        progress = []
+        finished = []
+        result = run_embedding(
+            model, None, None, state,
+            download_progress=progress.append,
+            download_finished=lambda: finished.append(True))
+        self.assertEqual(model.download_calls, 1)
+        self.assertEqual(progress, [50.0])
+        self.assertEqual(finished, [True])
+        # the download takes the first half of the overall progress
+        self.assertIn(25.0, state.progress)
+        self.assertEqual(result.embedding.shape[0], 2)
+
+    @patch(
+        "orangecontrib.imageanalytics.widgets.owimageembedding.ImageEmbedder")
+    def test_run_embedding_skips_download_when_cached(self, embedder_cls):
+        """
+        A cached model is embedded without downloading; completion of the
+        download phase is still reported.
+        """
+        embedder_cls.return_value.return_value = (np.zeros((1, 4)), None, 0)
+        model = StubEmbedderModel(downloaded=True)
+        finished = []
+        run_embedding(
+            model, None, None, FakeTaskState(),
+            download_finished=lambda: finished.append(True))
+        self.assertEqual(model.download_calls, 0)
+        self.assertEqual(finished, [True])
+
+    def test_run_embedding_interrupted_download(self):
+        """
+        An interruption request aborts a running download.
+        """
+        state = FakeTaskState()
+        state.interrupted = True
+        with self.assertRaises(InterruptedError):
+            run_embedding(StubEmbedderModel(), None, None, state)
+
+    def test_run_embedding_interrupted_cached_model(self):
+        """
+        An already interrupted task does not start embedding a cached
+        model even when no download runs.
+        """
+        state = FakeTaskState()
+        state.interrupted = True
+        model = StubEmbedderModel(downloaded=True)
+        with self.assertRaises(InterruptedError):
+            run_embedding(model, None, None, state)
+        self.assertEqual(model.download_calls, 0)
+
+    def test_run_embedding_download_error(self):
+        """
+        A failing download raises ModelDownloadError.
+        """
+        model = StubEmbedderModel(download_error=OSError("boom"))
+        with self.assertRaises(ModelDownloadError):
+            run_embedding(model, None, None, FakeTaskState())
+
+    def test_interrupted_download_resets_card(self):
+        """
+        An interrupted download leaves the card's progress state without
+        an error message.
+        """
+        w = self.widget
+        card = w.embedder_cards.active_card()
+        card.begin_download()
+        w.on_exception(InterruptedError("download interrupted"))
+        self.assertFalse(card.is_downloading())
+        self.assertFalse(w.Error.unexpected_error.is_shown())
+
+    def test_download_failure_reported_on_card(self):
+        """
+        A failed model download is reported on the card and in an error
+        message.
+        """
+        w = self.widget
+        card = w.embedder_cards.active_card()
+        card.begin_download()
+        w.on_exception(ModelDownloadError("boom"))
+        self.assertEqual(card.status(), STATUS_ERROR)
+        self.assertTrue(w.Error.download_failed.is_shown())
+        self.assertIn("boom", str(w.Error.download_failed))
+
+    @patch("orangecontrib.imageanalytics.widgets.owimageembedding."
+           "EmbedderModel.is_downloaded", return_value=False)
+    @patch("orangecontrib.imageanalytics.widgets.owimageembedding."
+           "EmbedderModel.download")
+    def test_cancel_interrupts_running_download(self, download_mock, _):
+        """
+        The Cancel button interrupts a model download that is part of the
+        embedding task, resets the card and shows no error.
+        """
+        w = self.widget
+        # the bundled SqueezeNet has nothing to download; use a local model
+        w.set_current_embedder(DEFAULT_EMBEDDER_KEY)
+        card = w.embedder_cards.active_card()
+        started = threading.Event()
+        done = threading.Event()
+
+        def slow_download(progress_callback=None):
+            started.set()
+            try:
+                for i in range(500):
+                    if progress_callback is not None:
+                        # raises InterruptedError once cancel is requested
+                        progress_callback(i, 1000)
+                    time.sleep(0.01)
+            finally:
+                done.set()
+
+        download_mock.side_effect = slow_download
+        self.send_signal(w.Inputs.images, load_images())
+        self.assertTrue(started.wait(10))
+        self.assertTrue(card.is_downloading())
+        w.cancel_button.click()
+        self.wait_until_finished()
+        self.assertTrue(done.wait(10))
+        self.assertFalse(card.is_downloading())
+        self.assertEqual(card.status(), STATUS_DOWNLOAD)
+        self.assertFalse(w.Error.unexpected_error.is_shown())
+        self.assertFalse(w.Error.download_failed.is_shown())
+
+    @patch("orangecontrib.imageanalytics.widgets.owimageembedding."
+           "EmbedderModel.is_downloaded", return_value=False)
+    @patch("orangecontrib.imageanalytics.widgets.owimageembedding."
+           "EmbedderModel.download")
+    def test_new_data_during_download_resets_card(self, download_mock, _):
+        """
+        Replacing the input data during a download cancels the task and
+        resets the card's progress state.
+        """
+        w = self.widget
+        # the bundled SqueezeNet has nothing to download; use a local model
+        w.set_current_embedder(DEFAULT_EMBEDDER_KEY)
+        card = w.embedder_cards.active_card()
+        started = threading.Event()
+        done = threading.Event()
+
+        def slow_download(progress_callback=None):
+            started.set()
+            try:
+                for i in range(500):
+                    if progress_callback is not None:
+                        progress_callback(i, 1000)
+                    time.sleep(0.01)
+            finally:
+                done.set()
+
+        download_mock.side_effect = slow_download
+        self.send_signal(w.Inputs.images, load_images())
+        self.assertTrue(started.wait(10))
+        self.assertTrue(card.is_downloading())
+        self.send_signal(w.Inputs.images, None)
+        self.assertTrue(done.wait(10))
+        self.assertFalse(card.is_downloading())
+        self.assertEqual(card.status(), STATUS_DOWNLOAD)
+
+    @patch("orangecontrib.imageanalytics.widgets.owimageembedding."
+           "EmbedderModel.is_downloaded", return_value=False)
+    @patch("orangecontrib.imageanalytics.widgets.owimageembedding.ImageEmbedder")
+    @patch("orangecontrib.imageanalytics.widgets.owimageembedding."
+           "EmbedderModel.download")
+    def test_switch_model_during_download_resets_old_card(
+            self, download_mock, embedder_cls, _):
+        """
+        Switching to another model during a download aborts the old task
+        and resets the old card's progress state.
+        """
+        w = self.widget
+        # the bundled SqueezeNet has nothing to download; use a local model
+        w.set_current_embedder(DEFAULT_EMBEDDER_KEY)
+        table = load_images()
+        embedder_cls.return_value.return_value = (table, None, 0)
+        old_card = w.embedder_cards.active_card()
+        old_key = w.current_embedder
+        started = threading.Event()
+        second_started = threading.Event()
+        calls = 0
+
+        def download(progress_callback=None):
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                started.set()
+                for i in range(500):
+                    if progress_callback is not None:
+                        progress_callback(i, 1000)
+                    time.sleep(0.01)
+            else:
+                second_started.set()
+                if progress_callback is not None:
+                    progress_callback(1, 1)
+
+        download_mock.side_effect = download
+        self.send_signal(w.Inputs.images, table)
+        self.assertTrue(started.wait(10))
+        new_key = "inceptionnext_tiny-local"
+        self.assertNotEqual(old_key, new_key)
+        w.set_current_embedder(new_key)
+        self.assertFalse(old_card.is_downloading())
+        self.assertEqual(old_card.status(), STATUS_DOWNLOAD)
+        self.assertTrue(second_started.wait(10))
+        self.wait_until_finished()
+        new_card = w.embedder_cards.active_card()
+        self.assertEqual(new_card.key(), new_key)
+        self.assertFalse(new_card.is_downloading())
+
+    @patch("orangecontrib.imageanalytics.widgets.owimageembedding."
+           "EmbedderModel.is_downloaded")
+    @patch("orangecontrib.imageanalytics.widgets.owimageembedding.ImageEmbedder")
+    def test_cached_after_begin_download_resets_card(
+            self, embedder_cls, is_downloaded_mock):
+        """
+        If the model becomes cached between commit and the worker's own
+        check, the card still leaves the progress state.
+        """
+        w = self.widget
+        # the bundled SqueezeNet has nothing to download; use a local model
+        w.set_current_embedder(DEFAULT_EMBEDDER_KEY)
+        table = load_images()
+        embedder_cls.return_value.return_value = (table, None, 0)
+        # commit sees not cached; _ensure_downloaded and refresh see cached
+        calls = iter([False])
+        is_downloaded_mock.side_effect = lambda: next(calls, True)
+        card = w.embedder_cards.active_card()
+        self.send_signal(w.Inputs.images, table)
+        self.wait_until_finished()
+        self.assertFalse(card.is_downloading())
+        self.assertEqual(card.status(), STATUS_READY)
+        self.assertFalse(w.Error.unexpected_error.is_shown())
+        self.assertFalse(w.Error.download_failed.is_shown())
+
+    @patch("orangecontrib.imageanalytics.widgets.owimageembedding."
+           "EmbedderModel.is_downloaded", return_value=False)
+    @patch("orangecontrib.imageanalytics.widgets.owimageembedding.run_embedding")
+    def test_retry_targets_failed_card_model(self, run_mock, _):
+        """
+        Activating the retry button on a failed card retries that card's
+        model, not whichever model happens to be active.
         """
         w = self.widget
         table = load_images()
         run_mock.return_value = Result(
             embedding=table, skip_images=None, num_skipped=0)
-
-        # no input data: a finished download must not start an embedding
-        w.embedder_cards.card_at(0).downloadFinished.emit(True, "")
-        self.wait_until_finished()
-        self.assertEqual(run_mock.call_count, 0)
-
         self.send_signal(w.Inputs.images, table)
         self.wait_until_finished()
         self.assertEqual(run_mock.call_count, 1)
+        run_mock.reset_mock()
 
-        # a finished download re-issues the embedding
-        w.embedder_cards.active_card().downloadFinished.emit(True, "")
+        other_key = "inceptionnext_tiny-local"
+        other_card = w.embedder_cards.card_for_key(other_key)
+        other_card.begin_download()
+        other_card.download_failed("boom")
+        w.Error.download_failed("boom")
+        other_card._retry_button.click()
         self.wait_until_finished()
-        self.assertEqual(run_mock.call_count, 2)
+        self.assertEqual(w.current_embedder, other_key)
+        self.assertEqual(run_mock.call_count, 1)
+        self.assertEqual(run_mock.call_args[0][0].key, other_key)
 
     def test_unknown_embedder(self):
         w = self.create_widget(OWImageEmbedding, stored_settings={

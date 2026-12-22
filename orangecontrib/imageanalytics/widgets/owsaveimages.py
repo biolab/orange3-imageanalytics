@@ -110,6 +110,18 @@ def _prepare_dir_and_save_images(
     return res
 
 
+#: Image sizes offered for scaling: sizes of embedders' inputs, and sizes
+#: used by the embedders that were formerly computed on a server
+SCALES = {
+    **{key: {"name": v["name"], "target_image_size": v["target_image_size"]}
+       for key, v in MODELS.items()},
+    "vgg16": {"name": "VGG-16", "target_image_size": (224, 224)},
+    "vgg19": {"name": "VGG-19", "target_image_size": (224, 224)},
+    "painters": {"name": "Painters", "target_image_size": (256, 256)},
+    "deeploc": {"name": "DeepLoc", "target_image_size": (64, 64)},
+    "openface": {"name": "openface", "target_image_size": (256, 256)},
+}
+
 class OWSaveImages(OWWidget, ConcurrentWidgetMixin):
     name = "Save Images"
     description = "Save images in the directory structure."
@@ -128,12 +140,12 @@ class OWSaveImages(OWWidget, ConcurrentWidgetMixin):
 
     want_main_area = False
     resizing_enabled = False
-    settings_version = 2
+    settings_version = 3
     last_dir: str = Setting("")
     dirname: str = Setting("", schema_only=True)
     auto_save: bool = Setting(False)
     use_scale: bool = Setting(False)
-    scale_key: str = Setting("inception-v3")
+    scale_key: str = Setting("inception-v3-local")
     file_format_index: int = Setting(0)
     image_attr_current_index: int = Setting(0)
 
@@ -148,8 +160,7 @@ class OWSaveImages(OWWidget, ConcurrentWidgetMixin):
         OWWidget.__init__(self)
         ConcurrentWidgetMixin.__init__(self)
 
-        self.available_scales = sorted(
-            MODELS.values(), key=lambda x: x["order"])
+        self.available_scales = list(SCALES.values())
 
         # create grid
         grid = QGridLayout()
@@ -177,7 +188,7 @@ class OWSaveImages(OWWidget, ConcurrentWidgetMixin):
             callback=self.setting_changed
         )
         self.scale_combo = ComboBox()
-        for key, v in sorted(MODELS.items(), key=lambda kv: kv[1]["order"]):
+        for key, v in SCALES.items():
             self.scale_combo.addItem(
                 "{} ({}×{})".format(v["name"], *v["target_image_size"]),
                 key,
@@ -185,6 +196,7 @@ class OWSaveImages(OWWidget, ConcurrentWidgetMixin):
         idx = self.scale_combo.findData(self.scale_key, Qt.ItemDataRole.UserRole)
         if idx < 0:
             idx = 0
+            self.scale_key = self.scale_combo.itemData(0)
         self.scale_combo.setCurrentIndex(idx)
         self.scale_combo.currentIndexChanged.connect(self._cb_scale_changed)
         hbox_scale.layout().addWidget(self.scale_combo)
@@ -268,7 +280,7 @@ class OWSaveImages(OWWidget, ConcurrentWidgetMixin):
             from_path, to_path = self.gather_paths()
             self.paths_queue = deque(list(zip(from_path, to_path)))
         image_size = \
-            MODELS[self.scale_key]["target_image_size"]\
+            SCALES[self.scale_key]["target_image_size"]\
             if self.use_scale else None
         self.bt_save.setText("Stop")
         self.start(_prepare_dir_and_save_images, self.paths_queue,
@@ -414,6 +426,10 @@ class OWSaveImages(OWWidget, ConcurrentWidgetMixin):
                 "openface",
             ][scale_index]
             settings["scale_key"] = scale_key
+        if version is None or version < 3:
+            # remote Inception v3 was removed; local one has the same size
+            if settings.get("scale_key") == "inception-v3":
+                settings["scale_key"] = "inception-v3-local"
 
 
 if __name__ == "__main__":  # pragma: no cover

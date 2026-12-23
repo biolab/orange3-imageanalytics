@@ -127,6 +127,9 @@ class TestOWImageEmbedding(WidgetTest):
         table = Table("iris")
         self.send_signal("Images", table)
         self.assertTrue(self.widget.Warning.no_image_attribute.is_shown())
+        # switching embedders on non-image data does not crash either
+        self.widget.embedder_cards.set_active_index(3)
+        self.assertFalse(self.widget.Error.unexpected_error.is_shown())
 
     def test_none_data(self):
         """
@@ -361,17 +364,6 @@ class TestOWImageEmbedding(WidgetTest):
         click_embedder_card(w, w.embedders.index("convnext_atto-local"))
         self.assertEqual(w.current_embedder, "convnext_atto-local")
         self.assertFalse(w.Error.unexpected_error.is_shown())
-
-    def test_not_image_data_attributes(self):
-        """
-        Test change of the attributes when data not images
-        """
-        w = self.widget
-        table = Table("iris")
-        self.send_signal(w.Inputs.images, table)
-        self.wait_until_finished()
-        # it should not crash
-        self.widget.embedder_cards.set_active_index(3)
 
     def test_cancel_embedding(self):
         table = load_images()

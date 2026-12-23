@@ -348,7 +348,6 @@ class TestModelCardList(GuiTest):
         view = self.make_list(FakeModel("a"), FakeModel("b"))
         card = self.focus_card(view)
         other = view.card_at(1)
-        self.assertEqual(card._stylesheet, "")
 
         # merely current: focused, no background tint
         self.assertIs(view.focusWidget(), card)

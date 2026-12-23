@@ -17,6 +17,9 @@ MODELS = {
     "inceptionnext_atto-local": {
         "name": "InceptionNeXt Atto",
         "description": "InceptionNeXt image recognition model trained on\nImageNet.",
+        "year": 2023,
+        "size": "8.4 MB",
+        "use": "Fast, lightweight image embedding",
         "target_image_size": (224, 224),
         "layers": ["penultimate"],
         "order": 0,
@@ -26,6 +29,9 @@ MODELS = {
     "inceptionnext_tiny-local": {
         "name": "InceptionNeXt Tiny",
         "description": "InceptionNeXt image recognition model trained on\nImageNet.",
+        "year": 2023,
+        "size": "56.2 MB",
+        "use": "Efficient general-purpose image recognition",
         "target_image_size": (224, 224),
         "layers": ["penultimate"],
         "order": 0,
@@ -35,6 +41,9 @@ MODELS = {
     "inception-v3-local": {
         "name": "Inception v3",
         "description": "Google's Inception v3 model trained on ImageNet.",
+        "year": 2015,
+        "size": "47.7 MB",
+        "use": "General-purpose image classification",
         "target_image_size": (299, 299),
         "layers": ["penultimate"],
         "order": 0,
@@ -44,6 +53,9 @@ MODELS = {
     "inception-v3": {
         "name": "Inception v3",
         "description": "Google's Inception v3 model trained on ImageNet.",
+        "year": 2015,
+        "size": None,
+        "use": "General-purpose image classification",
         "target_image_size": (299, 299),
         "layers": ["penultimate"],
         "order": 1,
@@ -56,6 +68,9 @@ MODELS = {
     "inception-v4-local": {
         "name": "Inception v4",
         "description": "Google's Inception v4 model trained on ImageNet.",
+        "year": 2016,
+        "size": "85.4 MB",
+        "use": "High-accuracy image recognition",
         "target_image_size": (299, 299),
         "layers": ["penultimate"],
         "order": 1,
@@ -65,6 +80,9 @@ MODELS = {
     "resnet18-local": {
         "name": "ResNet-B (18)",
         "description": "18-layer image recognition model trained on\nImageNet.",
+        "year": 2015,
+        "size": "23.4 MB",
+        "use": "Fast feature extraction, baseline classification",
         "target_image_size": (224, 224),
         "layers": ["penultimate"],
         "order": 2,
@@ -74,6 +92,9 @@ MODELS = {
     "resnet50-local": {
         "name": "ResNet-B (50)",
         "description": "50-layer image recognition model trained on\nImageNet.",
+        "year": 2015,
+        "size": "51.1 MB",
+        "use": "General-purpose transfer learning",
         "target_image_size": (224, 224),
         "layers": ["penultimate"],
         "order": 2,
@@ -83,6 +104,9 @@ MODELS = {
     "convnext_small-local": {
         "name": "ConvNeXt Small",
         "description": "ConvNeXt image recognition model trained on\nImageNet.",
+        "year": 2022,
+        "size": "117.2 MB",
+        "use": "High-quality visual feature extraction",
         "target_image_size": (224, 224),
         "layers": ["penultimate"],
         "order": 2,
@@ -92,6 +116,9 @@ MODELS = {
     "convnext_tiny-local": {
         "name": "ConvNeXt Tiny",
         "description": "ConvNeXt image recognition model trained on\nImageNet.",
+        "year": 2022,
+        "size": "89.3 MB",
+        "use": "Balanced accuracy and computational cost",
         "target_image_size": (224, 224),
         "layers": ["penultimate"],
         "order": 2,
@@ -101,6 +128,9 @@ MODELS = {
     "convnext_atto-local": {
         "name": "ConvNeXt Atto",
         "description": "ConvNeXt image recognition model trained on\nImageNet.",
+        "year": 2022,
+        "size": "7.4 MB",
+        "use": "Lightweight image embedding, edge computing",
         "target_image_size": (224, 224),
         "layers": ["penultimate"],
         "order": 2,
@@ -110,6 +140,9 @@ MODELS = {
     "painters": {
         "name": "Painters",
         "description": "A model trained to predict painters from artwork\nimages.",
+        "year": None,
+        "size": None,
+        "use": "Predicting painter of artwork",
         "target_image_size": (256, 256),
         "layers": ["penultimate"],
         "order": 4,
@@ -118,6 +151,9 @@ MODELS = {
     "deeploc": {
         "name": "DeepLoc",
         "description": "A model trained to analyze yeast cell images.",
+        "year": None,
+        "size": None,
+        "use": "Yeast cell image analysis",
         "target_image_size": (64, 64),
         "layers": ["penultimate"],
         "order": 5,
@@ -126,6 +162,9 @@ MODELS = {
     "vgg16": {
         "name": "VGG-16",
         "description": "16-layer image recognition model trained on\nImageNet.",
+        "year": 2014,
+        "size": None,
+        "use": "Image classification (ImageNet)",
         "target_image_size": (224, 224),
         "layers": ["penultimate"],
         "order": 2,
@@ -134,6 +173,9 @@ MODELS = {
     "vgg19": {
         "name": "VGG-19",
         "description": "19-layer image recognition model trained on\nImageNet.",
+        "year": 2014,
+        "size": None,
+        "use": "Image classification (ImageNet)",
         "target_image_size": (224, 224),
         "layers": ["penultimate"],
         "order": 3,
@@ -143,6 +185,9 @@ MODELS = {
         "name": "openface",
         "description": "Face recognition model trained on FaceScrub and\n"
         "CASIA-WebFace datasets.",
+        "year": 2014,
+        "size": None,
+        "use": "Face recognition",
         "target_image_size": (256, 256),
         "layers": ["penultimate"],
         "order": 6,
@@ -153,6 +198,9 @@ MODELS = {
         "description": "Deep model for image recognition that achieves \n"
         "AlexNet-level accuracy on ImageNet with \n"
         "50x fewer parameters.",
+        "year": 2016,
+        "size": None,
+        "use": "Resource-constrained image analytics",
         "target_image_size": (227, 227),
         "layers": ["penultimate"],
         "order": 1,

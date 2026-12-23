@@ -1,12 +1,10 @@
 import logging
+from functools import partial
 from types import SimpleNamespace
-from typing import Optional
+from typing import Callable, Optional
 
-from AnyQt.QtCore import Qt
-from AnyQt.QtWidgets import QPushButton, QStyle
-from AnyQt.QtWidgets import QFormLayout
-
-from orangewidget.utils.combobox import ComboBox
+from AnyQt.QtCore import Qt, Signal, Slot
+from AnyQt.QtWidgets import QPushButton, QFormLayout, QStyle, QWidget
 
 from Orange.data import Table, Variable
 from Orange.misc.utils.embedder_utils import EmbeddingConnectionError
@@ -19,65 +17,145 @@ from orangecontrib.imageanalytics.image_embedder import \
     MODELS as EMBEDDERS_INFO
 from orangecontrib.imageanalytics.image_embedder import ImageEmbedder
 from orangecontrib.imageanalytics.utils.image_utils import filter_image_attributes
+from orangecontrib.imageanalytics.widgets.utils.modelcardlist import (
+    Model, ModelCardList,
+)
+
+log = logging.getLogger(__name__)
+
+
+class EmbedderModel(Model):
+    """Model adapter for the image embedding task."""
+
+    def __init__(self, key, info):
+        super().__init__(key)
+        self.name = info["name"]
+        self.year = info.get("year")
+        self.size = info.get("size")
+        self.use = info.get("use", "")
+        model_cls = info.get("model")
+        self._model_cls = model_cls
+        self.is_local = bool(info.get("is_local")) and model_cls is not None
+        self.can_download = (
+            self.is_local and hasattr(model_cls, "download_from_hf"))
+        self.can_delete = self.can_download
+
+    def is_downloaded(self):
+        return not self.is_local or self._model_cls.is_cached()
+
+    def download(self, progress_callback=None):
+        self._model_cls.download_from_hf(
+            progress_callback=progress_callback)
+
+    def remove(self):
+        self._model_cls.remove_cached()
+
+
+class ModelDownloadError(Exception):
+    """The model files could not be downloaded."""
 
 
 class Result(SimpleNamespace):
     embedding: Optional[Table] = None
     skip_images: Optional[Table] = None
-    num_skipped: int = None
+    num_skipped: Optional[int] = None
+
+
+def _ensure_downloaded(
+    model: EmbedderModel,
+    state: TaskState,
+    download_progress: Optional[Callable[[float], None]] = None,
+) -> bool:
+    """Download the model files if they are not cached yet.
+
+    Returns ``True`` when a download ran. ``download_progress`` receives
+    the download percent and runs in the worker thread; it must be
+    thread-safe. An interruption request raises ``InterruptedError``;
+    a failing download raises ``ModelDownloadError``.
+    """
+    if state.is_interruption_requested():
+        raise InterruptedError("download interrupted")
+    if model.is_downloaded():
+        return False
+    state.set_status("Downloading model")
+
+    def progress_callback(count, total):
+        if state.is_interruption_requested():
+            raise InterruptedError("download interrupted")
+        if total and total > 0:
+            percent = min(100.0, count / total * 100)
+            # the download takes the first half of the overall progress
+            state.set_progress_value(percent / 2)
+            if download_progress is not None:
+                download_progress(percent)
+
+    try:
+        model.download(progress_callback=progress_callback)
+    except InterruptedError:
+        raise
+    except Exception as ex:
+        raise ModelDownloadError(str(ex)) from ex
+    finally:
+        state.set_status("")
+    return True
 
 
 def run_embedding(
+    model: EmbedderModel,
     images: Table,
     file_paths_attr: Variable,
-    embedder_name: str,
     state: TaskState,
+    download_progress: Optional[Callable[[float], None]] = None,
+    download_finished: Optional[Callable[[], None]] = None,
 ) -> Result:
     """
-    Run the embedding process
+    Download the model files if needed and run the embedding process.
+
+    Download and embedding form a single task, so an interruption
+    request (the widget's Cancel button) aborts either phase.
 
     Parameters
     ----------
+    model
+        Adapter for the current embedder; its files are downloaded first
+        when they are not cached yet.
     images
         Data table with images to embed.
     file_paths_attr
         The column of the table with images.
-    embedder_name
-        The name of selected embedder.
     state
         State object used for controlling and progress.
+    download_progress, download_finished
+        Optional thread-safe callbacks reporting the download progress
+        (percent) and the completion of the download phase
+        (``download_finished`` is called even when the model is cached).
 
     Returns
     -------
     The object that holds embedded images, skipped images, and number
     of skipped images.
     """
+    downloaded = _ensure_downloaded(model, state, download_progress)
+    if state.is_interruption_requested():
+        raise InterruptedError("embedding interrupted")
+    if download_finished is not None:
+        download_finished()
 
-    embedder = ImageEmbedder(model=embedder_name)
-    if embedder.is_local_embedder():
-        model_cls = embedder._model_settings["model"]
-        if not model_cls.is_cached():
-            def callback(count, total):
-                if state.is_interruption_requested():
-                    raise Exception()
-                if total > 0:
-                    state.set_progress_value(count / total * 100)
-            state.set_status("Downloading model. Please hold.")
-            try:
-                model_cls.download_from_hf(progress_callback=callback)
-            finally:
-                state.set_status("")
-                state.set_progress_value(0)
+    embedder = ImageEmbedder(model=model.key)
+
     def callback(s):
         if state.is_interruption_requested():
-            raise Exception()
-        state.set_progress_value(s * 100)
+            raise InterruptedError("embedding interrupted")
+        # after a download the embedding covers the upper progress half
+        state.set_progress_value(50 + s * 50 if downloaded else s * 100)
 
     try:
         emb, skip, n_skip = embedder(images, col=file_paths_attr, callback=callback)
     except EmbeddingConnectionError:
         state.set_partial_result("squeezenet")
-        embedder = ImageEmbedder(model="squeezenet")
+        fallback = EmbedderModel("squeezenet", EMBEDDERS_INFO["squeezenet"])
+        _ensure_downloaded(fallback, state)
+        embedder = ImageEmbedder(model=fallback.key)
         emb, skip, n_skip = embedder(images, col=file_paths_attr, callback=callback)
 
     return Result(embedding=emb, skip_images=skip, num_skipped=n_skip)
@@ -89,6 +167,11 @@ class OWImageEmbedding(OWWidget, ConcurrentWidgetMixin):
     keywords = "image embedding, embedding, image"
     icon = "icons/ImageEmbedding-symbolic.svg"
     priority = 150
+
+    #: ``(key, percent)`` download progress, emitted from the worker thread
+    downloadProgress = Signal(str, float)
+    #: Emitted with the key when a background download has completed
+    downloadFinished = Signal(str)
 
     want_main_area = False
     buttons_area_orientation = Qt.Vertical
@@ -113,13 +196,13 @@ class OWImageEmbedding(OWWidget, ConcurrentWidgetMixin):
 
     class Error(OWWidget.Error):
         unexpected_error = Msg("Embedding error: {}")
+        download_failed = Msg("Model download failed: {}")
 
     settings_version = 2
     cb_image_attr_current_id = Setting(default=0)
 
     current_embedder: str = Setting("inceptionnext_atto-local")
     _previous_attr_id = None
-    _previous_embedder_id = None
 
     _NO_DATA_INFO_TEXT = "No data on input."
 
@@ -132,8 +215,8 @@ class OWImageEmbedding(OWWidget, ConcurrentWidgetMixin):
         )
         self._image_attributes = None
         self._input_data = None
-        self._log = logging.getLogger(__name__)
         self._task = None
+        self._downloading_key: Optional[str] = None
         self._setup_layout()
 
     def _setup_layout(self):
@@ -141,7 +224,7 @@ class OWImageEmbedding(OWWidget, ConcurrentWidgetMixin):
             spacing=8,
             labelAlignment=Qt.AlignLeft,
             formAlignment=Qt.AlignLeft,
-            fieldGrowthPolicy=QFormLayout.AllNonFixedFieldsGrow
+            fieldGrowthPolicy=QFormLayout.ExpandingFieldsGrow,
         )
         gui.widgetBox(self.controlArea, "Settings", orientation=form)
 
@@ -153,27 +236,35 @@ class OWImageEmbedding(OWWidget, ConcurrentWidgetMixin):
             orientation=Qt.Horizontal,
             callback=self._cb_image_attr_changed,
         )
-        self.cb_embedder = ComboBox()
-        names = [
-            (e, EMBEDDERS_INFO[e]["name"]
-            + (" (Remote)" if not EMBEDDERS_INFO[e].get("is_local") else ""))
-            for e in self.embedders
-        ]
-        for key, name in names:
-            self.cb_embedder.addItem(name, userData=key)
+        self.embedder_models = {
+            key: EmbedderModel(key, EMBEDDERS_INFO[key])
+            for key in self.embedders
+        }
+        self.embedder_cards = ModelCardList()
+        for key in self.embedders:
+            card = self.embedder_cards.add_model(self.embedder_models[key])
+            card.retryRequested.connect(self._retry_download)
+        self.embedder_cards.setMinimumSize(400, 280)
+        self.embedder_cards.activated.connect(self._embedder_activated)
+        self.downloadProgress.connect(self._card_download_progress)
+        self.downloadFinished.connect(self._card_download_done)
 
-        index = self.cb_embedder.findData(self.current_embedder)
-        if index == -1:
-            index = 0
-        self.cb_embedder.setCurrentIndex(index)
-        current_embedder = self.cb_embedder.currentData()
-        self.cb_embedder.currentIndexChanged.connect(self._cb_embedder_changed)
-        self.embedder_info = gui.widgetLabel(
-            None, EMBEDDERS_INFO[current_embedder]["description"]
+        # fall back to the first embedder if the stored one is not available
+        key = (
+            self.current_embedder
+            if self.current_embedder in EMBEDDERS_INFO
+            else self.embedders[0]
         )
+        self.current_embedder = key
+        self.embedder_info = gui.widgetLabel(
+            None, EMBEDDERS_INFO[key]["description"]
+        )
+        self.embedder_cards.set_active_index(self.embedders.index(key))
         form.addRow("Image attribute:", self.cb_image_attr)
-        form.addRow("Embedder:", self.cb_embedder)
-        form.setWidget(2, QFormLayout.ItemRole.SpanningRole, self.embedder_info)
+        # the cards are added as a spanning row under the "Embedder:" label
+        form.addRow("Embedder:", QWidget())
+        form.setWidget(2, QFormLayout.ItemRole.SpanningRole, self.embedder_cards)
+        form.setWidget(3, QFormLayout.ItemRole.SpanningRole, self.embedder_info)
 
         self.auto_commit_widget = gui.auto_commit(
             widget=self.buttonsArea,
@@ -190,30 +281,9 @@ class OWImageEmbedding(OWWidget, ConcurrentWidgetMixin):
         self.buttonsArea.layout().addWidget(self.cancel_button)
         self.cancel_button.setDisabled(True)
 
-    def set_input_data_summary(self, data):
-        if data is None:
-            self.info.set_input_summary(self.info.NoInput)
-        else:
-            self.info.set_input_summary(
-                str(len(data)), f"Data have {len(data)} instances"
-            )
-
-    def set_output_data_summary(self, data_emb, data_skip):
-        if data_emb is None and data_skip is None:
-            self.info.set_output_summary(self.info.NoOutput)
-        else:
-            success = 0 if data_emb is None else len(data_emb)
-            skip = 0 if data_skip is None else len(data_skip)
-            self.info.set_output_summary(
-                f"{success}",
-                f"{success} images successfully embedded ,\n"
-                f"{skip} images skipped.",
-            )
-
     @Inputs.images
     def set_data(self, data):
         self.Warning.clear()
-        self.set_input_data_summary(data)
         self.cancel()
         self.clear_outputs()
 
@@ -245,20 +315,67 @@ class OWImageEmbedding(OWWidget, ConcurrentWidgetMixin):
             self.cancel()
             self.commit.deferred()
 
-    def _cb_embedder_changed(self):
-        key = self.cb_embedder.currentData()
-        self.set_current_embedder(key)
+    def _embedder_activated(self, index: int):
+        self.set_current_embedder(self.embedder_cards.card_at(index).key())
+
+    def _finish_download(self):
+        """Leave the download state on any card still showing progress."""
+        self._downloading_key = None
+        for i in range(self.embedder_cards.count()):
+            card = self.embedder_cards.card_at(i)
+            if card.is_downloading():
+                card.end_download()
+
+    def _downloading_card(self):
+        """Return the card currently showing a download, if any."""
+        if self._downloading_key is not None:
+            card = self.embedder_cards.card_for_key(self._downloading_key)
+            if card is not None and card.is_downloading():
+                return card
+        card = self.embedder_cards.active_card()
+        if card is not None and card.is_downloading():
+            return card
+        return None
+
+    @Slot(str, float)
+    def _card_download_progress(self, key: str, percent: float):
+        """Mirror a background download's progress onto its card."""
+        if key == self._downloading_key:
+            card = self.embedder_cards.card_for_key(key)
+            if card is not None and card.is_downloading():
+                card.set_progress(percent)
+
+    @Slot(str)
+    def _card_download_done(self, key: str):
+        """Switch the card out of the download state once cached."""
+        if key == self._downloading_key:
+            self._finish_download()
+
+    @Slot(str)
+    def _retry_download(self, key: str):
+        """Retry a failed download for the model with key."""
+        if key not in self.embedder_models:
+            return  # pragma: no cover
+        switched = key != self.current_embedder
+        if switched:
+            self.set_current_embedder(key)
+        if self._input_data is None:
+            card = self.embedder_cards.card_for_key(key)
+            if card is not None:
+                card.refresh_status()
+            self.Error.download_failed.clear()
+        elif not switched:
+            self.commit.deferred()
 
     def set_current_embedder(self, key):
-        """Set current selected embedder
+        """Set the current embedder
 
         `key` must key into EMBEDDERS_INFO
         """
-        index = self.cb_embedder.findData(key)
-        assert index != -1
+        assert key in EMBEDDERS_INFO
         if self.current_embedder != key:
-            self.cb_embedder.setCurrentIndex(index)
             self.current_embedder = key
+            self.embedder_cards.set_active_index(self.embedders.index(key))
             self.embedder_info.setText(
                 EMBEDDERS_INFO[key]["description"]
             )
@@ -268,18 +385,33 @@ class OWImageEmbedding(OWWidget, ConcurrentWidgetMixin):
 
     @gui.deferred
     def commit(self):
+        self._finish_download()
         if not self._image_attributes or self._input_data is None:
             self.clear_outputs()
             return
 
+        model = self.embedder_models[self.current_embedder]
+        card = self.embedder_cards.active_card()
+        if card is not None:
+            if not model.is_downloaded():
+                # the task downloads the model files before embedding; the
+                # card shows the progress while it runs
+                card.begin_download()
+                self._downloading_key = model.key
+            else:
+                card.refresh_status()
+
         self.cancel_button.setDisabled(False)
 
-        embedder_name = self.current_embedder
         image_attribute = self._image_attributes[self.cb_image_attr_current_id]
+        key = model.key
         self.start(
-            run_embedding, self._input_data, image_attribute, embedder_name
+            run_embedding, model, self._input_data, image_attribute,
+            download_progress=partial(self.downloadProgress.emit, key),
+            download_finished=partial(self.downloadFinished.emit, key),
         )
         self.Error.unexpected_error.clear()
+        self.Error.download_failed.clear()
 
     def on_done(self, result: Result) -> None:
         """
@@ -291,10 +423,13 @@ class OWImageEmbedding(OWWidget, ConcurrentWidgetMixin):
             Embedding results.
         """
         self.cancel_button.setDisabled(True)
+        self._finish_download()
         assert len(self._input_data) == len(result.embedding or []) + len(
             result.skip_images or []
         )
         self._send_output_signals(result)
+        # the model may have been downloaded during the embedding
+        self.embedder_cards.refresh_statuses()
 
     def on_partial_result(self, result: str) -> None:
         self._switch_to_local_embedder()
@@ -308,14 +443,27 @@ class OWImageEmbedding(OWWidget, ConcurrentWidgetMixin):
         ex
             Exception occurred during the embedding.
         """
-        log = logging.getLogger(__name__)
         log.debug(ex, exc_info=ex)
         self.cancel_button.setDisabled(True)
-        self.Error.unexpected_error(str(ex), exc_info=ex)
+        card = self._downloading_card()
+        if isinstance(ex, InterruptedError):
+            # the user cancelled the task; this is not an error
+            self.Error.unexpected_error.clear()
+            self._finish_download()
+            return
+        if isinstance(ex, ModelDownloadError) and card is not None:
+            self._downloading_key = None
+            card.download_failed(str(ex))
+            self.Error.download_failed(str(ex), exc_info=ex)
+        else:
+            # report failures not associated with a card's download
+            self._finish_download()
+            self.Error.unexpected_error(str(ex), exc_info=ex)
         self.clear_outputs()
 
     def cancel(self):
         self.cancel_button.setDisabled(True)
+        self._finish_download()
         super().cancel()
 
     def _switch_to_local_embedder(self):
@@ -328,11 +476,10 @@ class OWImageEmbedding(OWWidget, ConcurrentWidgetMixin):
         self.Outputs.skipped_images.send(result.skip_images)
         if result.num_skipped != 0:
             self.Warning.images_skipped(result.num_skipped)
-        self.set_output_data_summary(result.embedding, result.skip_images)
 
     def clear_outputs(self):
         self._send_output_signals(
-            Result(embedding=None, skpped_images=None, num_skipped=0)
+            Result(embedding=None, skip_images=None, num_skipped=0)
         )
 
     def onDeleteWidget(self):

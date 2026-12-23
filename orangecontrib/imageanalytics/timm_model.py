@@ -251,6 +251,15 @@ class TimmModel(ORTModel):
     def is_cached(cls):
         return os.path.isfile(cls.cached_model_path) and os.path.isfile(cls.cached_config_path)
 
+    @classmethod
+    def remove_cached(cls):
+        """Remove the cached model and config files, if they exist."""
+        for path in (cls.cached_model_path, cls.cached_config_path):
+            try:
+                os.remove(path)
+            except FileNotFoundError:
+                pass
+
 
 class InceptionV3(TimmModel):
     ModelName = "inception_v3.tv_in1k"

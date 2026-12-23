@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg width="24" height="24" viewBox="0 0 24 24" xmlns="http://www.w3.org/2000/svg">
+  <defs>
+    <style type="text/css" id="current-color-scheme">
+      .ColorScheme-Text { color:#4d4d4d; }
+      .ColorScheme-PositiveText { color:#27ae60; }
+    </style>
+  </defs>
+  <g class="ColorScheme-PositiveText"
+     style="fill:none;stroke:currentColor;stroke-width:3.4;
+            stroke-linecap:round;stroke-linejoin:round">
+    <path d="M4.8 12.8 9.6 17.6 19.2 7.9"/>
+  </g>
+</svg>

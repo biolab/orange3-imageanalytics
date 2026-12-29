@@ -364,6 +364,21 @@ class TestOWSaveImages(WidgetTest):
             self.assertTrue(os.path.exists(os.path.join(save_dir, str(row["image"]))))
         self.assertFalse(self.widget.Error.general_error.is_shown())
 
+    def test_migrate_scale(self):
+        w = self.create_widget(OWSaveImages, stored_settings={
+            "__version__": 2, "scale_key": "inception-v3"})
+        self.assertEqual(w.scale_key, "inception-v3-local")
+        self.assertEqual(w.scale_combo.currentData(), "inception-v3-local")
+
+        w = self.create_widget(OWSaveImages, stored_settings={
+            "__version__": 1, "scale_index": 4})
+        self.assertEqual(w.scale_key, "painters")
+        self.assertEqual(w.scale_combo.currentText(), "Painters (256×256)")
+
+        w = self.create_widget(OWSaveImages, stored_settings={
+            "__version__": 3, "scale_key": "unknown"})
+        self.assertEqual(w.scale_key, w.scale_combo.itemData(0))
+
 
 @unittest.skipUnless(sys.platform in ("darwin", "win32"),
                      "Test for native dialog on Windows and macOS")

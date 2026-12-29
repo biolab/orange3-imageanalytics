@@ -2,23 +2,33 @@ import logging
 from types import SimpleNamespace
 from typing import Optional
 
-from AnyQt.QtCore import Qt
-from AnyQt.QtWidgets import QPushButton, QStyle
-from AnyQt.QtWidgets import QFormLayout
-
-from orangewidget.utils.combobox import ComboBox
+import requests
+from AnyQt.QtCore import Qt, QItemSelectionModel
+from AnyQt.QtGui import QStandardItem, QStandardItemModel
+from AnyQt.QtWidgets import (
+    QAbstractItemView,
+    QFormLayout,
+    QHeaderView,
+    QPushButton,
+    QSizePolicy,
+    QStyle,
+    QTableView,
+)
 
 from Orange.data import Table, Variable
-from Orange.misc.utils.embedder_utils import EmbeddingConnectionError
 from Orange.widgets import gui
 from Orange.widgets.settings import Setting
 from Orange.widgets.utils.concurrent import ConcurrentWidgetMixin, TaskState
 from Orange.widgets.utils.itemmodels import VariableListModel
 from Orange.widgets.widget import Input, Msg, Output, OWWidget
 from orangecontrib.imageanalytics.image_embedder import \
-    MODELS as EMBEDDERS_INFO
+    MODELS as EMBEDDERS_INFO, DEFAULT_EMBEDDER, REMOVED_EMBEDDERS
 from orangecontrib.imageanalytics.image_embedder import ImageEmbedder
 from orangecontrib.imageanalytics.utils.image_utils import filter_image_attributes
+
+
+KeyRole = Qt.UserRole + 1
+DOWNLOADED_COLUMN = 5
 
 
 class Result(SimpleNamespace):
@@ -54,39 +64,35 @@ def run_embedding(
     """
 
     embedder = ImageEmbedder(model=embedder_name)
-    if embedder.is_local_embedder():
-        model_cls = embedder._model_settings["model"]
-        if not model_cls.is_cached():
-            def callback(count, total):
-                if state.is_interruption_requested():
-                    raise Exception()
-                if total > 0:
-                    state.set_progress_value(count / total * 100)
-            state.set_status("Downloading model. Please hold.")
-            try:
-                model_cls.download_from_hf(progress_callback=callback)
-            finally:
-                state.set_status("")
-                state.set_progress_value(0)
+    if not embedder.is_cached():
+        def download_callback(count, total):
+            if state.is_interruption_requested():
+                raise Exception()  # pylint: disable=broad-exception-raised
+            if total > 0:
+                state.set_progress_value(count / total * 100)
+        state.set_status("Downloading model ...")
+        try:
+            embedder.download(progress_callback=download_callback)
+        finally:
+            state.set_status("")
+            state.set_progress_value(0)
+
     def callback(s):
         if state.is_interruption_requested():
-            raise Exception()
+            raise Exception()  # pylint: disable=broad-exception-raised
         state.set_progress_value(s * 100)
 
-    try:
-        emb, skip, n_skip = embedder(images, col=file_paths_attr, callback=callback)
-    except EmbeddingConnectionError:
-        state.set_partial_result("squeezenet")
-        embedder = ImageEmbedder(model="squeezenet")
-        emb, skip, n_skip = embedder(images, col=file_paths_attr, callback=callback)
-
+    emb, skip, n_skip = embedder(images, col=file_paths_attr, callback=callback)
     return Result(embedding=emb, skip_images=skip, num_skipped=n_skip)
 
 
 class OWImageEmbedding(OWWidget, ConcurrentWidgetMixin):
     name = "Image Embedding"
     description = "Image embedding through deep neural networks."
-    keywords = "image embedding, embedding, image"
+    keywords = (
+        "image embedding, embedding, image, inception, inceptionnext, "
+        "squeezenet, resnet, convnext"
+    )
     icon = "icons/ImageEmbedding-symbolic.svg"
     priority = 150
 
@@ -103,8 +109,8 @@ class OWImageEmbedding(OWWidget, ConcurrentWidgetMixin):
         skipped_images = Output("Skipped Images", Table)
 
     class Warning(OWWidget.Warning):
-        switched_local_embedder = Msg(
-            "No internet connection: switched to local embedder"
+        embedder_replaced = Msg(
+            "{} is no longer available; {} is used instead."
         )
         no_image_attribute = Msg(
             "Please provide data with an image attribute."
@@ -112,12 +118,19 @@ class OWImageEmbedding(OWWidget, ConcurrentWidgetMixin):
         images_skipped = Msg("{} images are skipped.")
 
     class Error(OWWidget.Error):
+        no_connection = Msg(
+            "The model could not be downloaded. Please check the internet "
+            "connection."
+        )
+        download_error = Msg("The model could not be downloaded: {}")
         unexpected_error = Msg("Embedding error: {}")
 
-    settings_version = 2
+    settings_version = 3
     cb_image_attr_current_id = Setting(default=0)
 
-    current_embedder: str = Setting("inceptionnext_atto-local")
+    current_embedder: str = Setting(DEFAULT_EMBEDDER)
+    #: name of a removed embedder that was replaced at settings migration
+    replaced_embedder: str = Setting("", schema_only=True)
     _previous_attr_id = None
     _previous_embedder_id = None
 
@@ -127,14 +140,20 @@ class OWImageEmbedding(OWWidget, ConcurrentWidgetMixin):
         OWWidget.__init__(self)
         ConcurrentWidgetMixin.__init__(self)
 
-        self.embedders = sorted(
-            list(EMBEDDERS_INFO), key=lambda k: EMBEDDERS_INFO[k]["order"]
-        )
+        self.embedders = list(EMBEDDERS_INFO)
+        if self.current_embedder not in EMBEDDERS_INFO:
+            self.current_embedder = DEFAULT_EMBEDDER
         self._image_attributes = None
         self._input_data = None
         self._log = logging.getLogger(__name__)
         self._task = None
         self._setup_layout()
+        if self.replaced_embedder:
+            self.Warning.embedder_replaced(
+                self.replaced_embedder,
+                EMBEDDERS_INFO[self.current_embedder]["name"]
+            )
+            self.replaced_embedder = ""
 
     def _setup_layout(self):
         form = QFormLayout(
@@ -143,7 +162,7 @@ class OWImageEmbedding(OWWidget, ConcurrentWidgetMixin):
             formAlignment=Qt.AlignLeft,
             fieldGrowthPolicy=QFormLayout.AllNonFixedFieldsGrow
         )
-        gui.widgetBox(self.controlArea, "Settings", orientation=form)
+        box = gui.widgetBox(self.controlArea, "Settings")
 
         self.cb_image_attr = gui.comboBox(
             widget=None,
@@ -153,27 +172,60 @@ class OWImageEmbedding(OWWidget, ConcurrentWidgetMixin):
             orientation=Qt.Horizontal,
             callback=self._cb_image_attr_changed,
         )
-        self.cb_embedder = ComboBox()
-        names = [
-            (e, EMBEDDERS_INFO[e]["name"]
-            + (" (Remote)" if not EMBEDDERS_INFO[e].get("is_local") else ""))
-            for e in self.embedders
-        ]
-        for key, name in names:
-            self.cb_embedder.addItem(name, userData=key)
-
-        index = self.cb_embedder.findData(self.current_embedder)
-        if index == -1:
-            index = 0
-        self.cb_embedder.setCurrentIndex(index)
-        current_embedder = self.cb_embedder.currentData()
-        self.cb_embedder.currentIndexChanged.connect(self._cb_embedder_changed)
-        self.embedder_info = gui.widgetLabel(
-            None, EMBEDDERS_INFO[current_embedder]["description"]
-        )
         form.addRow("Image attribute:", self.cb_image_attr)
-        form.addRow("Embedder:", self.cb_embedder)
-        form.setWidget(2, QFormLayout.ItemRole.SpanningRole, self.embedder_info)
+        box.layout().addLayout(form)
+
+        self.embedders_model = QStandardItemModel(self)
+        self.embedders_model.setHorizontalHeaderLabels(
+            ["Model", "Year", "Size", "Dims", "Typical use", ""]
+        )
+        tooltips = [None, "Year of publication", "Number of parameters",
+                    "Embedding dimensions", None, "Downloaded"]
+        for column, tip in enumerate(tooltips):
+            if tip:
+                self.embedders_model.horizontalHeaderItem(column).setToolTip(tip)
+        for key in self.embedders:
+            info = EMBEDDERS_INFO[key]
+            row = [
+                QStandardItem(info["name"]),
+                QStandardItem(str(info["year"])),
+                QStandardItem(info["size"]),
+                QStandardItem(str(info["dims"])),
+                QStandardItem(info["use"]),
+                QStandardItem(),
+            ]
+            row[0].setData(key, KeyRole)
+            for item in row:
+                item.setEditable(False)
+                item.setToolTip(info["description"])
+            for item in row[1:4]:
+                item.setTextAlignment(Qt.AlignRight | Qt.AlignVCenter)
+            row[DOWNLOADED_COLUMN].setTextAlignment(Qt.AlignCenter)
+            self.embedders_model.appendRow(row)
+
+        view = self.embedders_view = QTableView(
+            selectionBehavior=QAbstractItemView.SelectRows,
+            selectionMode=QAbstractItemView.SingleSelection,
+            editTriggers=QAbstractItemView.NoEditTriggers,
+            showGrid=False,
+            cornerButtonEnabled=False,
+            wordWrap=False,
+            horizontalScrollBarPolicy=Qt.ScrollBarAlwaysOff,
+        )
+        view.setModel(self.embedders_model)
+        view.verticalHeader().hide()
+        view.verticalHeader().setSectionResizeMode(QHeaderView.ResizeToContents)
+        header = view.horizontalHeader()
+        header.setSectionResizeMode(QHeaderView.ResizeToContents)
+        header.setSectionResizeMode(0, QHeaderView.Stretch)
+        header.setHighlightSections(False)
+        view.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+        box.layout().addWidget(view)
+
+        self._update_download_marks()
+        self._fit_view()
+        self._select_embedder_row()
+        view.selectionModel().selectionChanged.connect(self._on_embedder_selected)
 
         self.auto_commit_widget = gui.auto_commit(
             widget=self.buttonsArea,
@@ -245,26 +297,61 @@ class OWImageEmbedding(OWWidget, ConcurrentWidgetMixin):
             self.cancel()
             self.commit.deferred()
 
-    def _cb_embedder_changed(self):
-        key = self.cb_embedder.currentData()
-        self.set_current_embedder(key)
+    def _fit_view(self):
+        view = self.embedders_view
+        view.resizeColumnsToContents()
+        header = view.horizontalHeader()
+        width = sum(header.sectionSize(i) for i in range(header.count()))
+        height = header.sizeHint().height() + sum(
+            view.rowHeight(i) for i in range(self.embedders_model.rowCount())
+        )
+        frame = 2 * view.frameWidth()
+        view.setMinimumWidth(width + frame + 24)
+        view.setFixedHeight(height + frame)
+
+    def _select_embedder_row(self):
+        row = self.embedders.index(self.current_embedder)
+        index = self.embedders_model.index(row, 0)
+        self.embedders_view.selectionModel().select(
+            index,
+            QItemSelectionModel.ClearAndSelect | QItemSelectionModel.Rows,
+        )
+        self.embedders_view.setCurrentIndex(index)
+        self.embedders_view.scrollTo(index)
+
+    def _update_download_marks(self):
+        for row, key in enumerate(self.embedders):
+            info = EMBEDDERS_INFO[key]
+            cached = info["model"].is_cached()
+            item = self.embedders_model.item(row, DOWNLOADED_COLUMN)
+            item.setText("✓" if cached else "")
+            if not info["download"]:
+                tip = "Included with the add-on"
+            elif cached:
+                tip = "Downloaded"
+            else:
+                tip = f"Downloads ≈{info['download']:,} MB on first use"
+            item.setToolTip(tip)
+
+    def _on_embedder_selected(self):
+        rows = self.embedders_view.selectionModel().selectedRows()
+        if not rows:  # keep the selection
+            self._select_embedder_row()
+            return
+        self.set_current_embedder(rows[0].data(KeyRole))
 
     def set_current_embedder(self, key):
         """Set current selected embedder
 
         `key` must key into EMBEDDERS_INFO
         """
-        index = self.cb_embedder.findData(key)
-        assert index != -1
+        assert key in EMBEDDERS_INFO
         if self.current_embedder != key:
-            self.cb_embedder.setCurrentIndex(index)
             self.current_embedder = key
-            self.embedder_info.setText(
-                EMBEDDERS_INFO[key]["description"]
-            )
+            self._select_embedder_row()
+            self.Warning.embedder_replaced.clear()
             self.cancel()
             self.commit.deferred()
-            self.Warning.switched_local_embedder.clear()
 
     @gui.deferred
     def commit(self):
@@ -276,10 +363,10 @@ class OWImageEmbedding(OWWidget, ConcurrentWidgetMixin):
 
         embedder_name = self.current_embedder
         image_attribute = self._image_attributes[self.cb_image_attr_current_id]
+        self.Error.clear()
         self.start(
             run_embedding, self._input_data, image_attribute, embedder_name
         )
-        self.Error.unexpected_error.clear()
 
     def on_done(self, result: Result) -> None:
         """
@@ -291,13 +378,11 @@ class OWImageEmbedding(OWWidget, ConcurrentWidgetMixin):
             Embedding results.
         """
         self.cancel_button.setDisabled(True)
+        self._update_download_marks()
         assert len(self._input_data) == len(result.embedding or []) + len(
             result.skip_images or []
         )
         self._send_output_signals(result)
-
-    def on_partial_result(self, result: str) -> None:
-        self._switch_to_local_embedder()
 
     def on_exception(self, ex: Exception) -> None:
         """
@@ -311,16 +396,18 @@ class OWImageEmbedding(OWWidget, ConcurrentWidgetMixin):
         log = logging.getLogger(__name__)
         log.debug(ex, exc_info=ex)
         self.cancel_button.setDisabled(True)
-        self.Error.unexpected_error(str(ex), exc_info=ex)
+        self._update_download_marks()
+        if isinstance(ex, (requests.ConnectionError, requests.Timeout)):
+            self.Error.no_connection()
+        elif isinstance(ex, requests.HTTPError):
+            self.Error.download_error(str(ex))
+        else:
+            self.Error.unexpected_error(str(ex), exc_info=ex)
         self.clear_outputs()
 
     def cancel(self):
         self.cancel_button.setDisabled(True)
         super().cancel()
-
-    def _switch_to_local_embedder(self):
-        self.Warning.switched_local_embedder()
-        self.set_current_embedder("squeezenet")
 
     def _send_output_signals(self, result: Result) -> None:
         self.Warning.images_skipped.clear()
@@ -341,8 +428,9 @@ class OWImageEmbedding(OWWidget, ConcurrentWidgetMixin):
 
     @classmethod
     def migrate_settings(cls, settings, version):
-        if version is None or version < 2:
-            cb_embedder_current_id = settings.pop("cb_embedder_current_id", 0)
+        if (version is None or version < 2) \
+                and "cb_embedder_current_id" in settings:
+            cb_embedder_current_id = settings.pop("cb_embedder_current_id")
             current_embedder = [
                 "inception-v3",
                 "squeezenet",
@@ -353,6 +441,13 @@ class OWImageEmbedding(OWWidget, ConcurrentWidgetMixin):
                 "openface",
             ][cb_embedder_current_id]
             settings["current_embedder"] = current_embedder
+        if version is None or version < 3:
+            # remote embedders were removed in version 3
+            key = settings.get("current_embedder")
+            if key in REMOVED_EMBEDDERS:
+                name, settings["current_embedder"] = REMOVED_EMBEDDERS[key]
+                if key != "inception-v3":  # local Inception v3 is the same
+                    settings["replaced_embedder"] = name
 
 
 if __name__ == "__main__":
